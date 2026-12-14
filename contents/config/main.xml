@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 https://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+    <kcfgfile name="" />
+    <group name="General">
+        <entry name="stops" type="String">
+            <default>[{"network":"mvg","id":"de:09162:2","name":"Marienplatz","place":"München","latitude":48.137245,"longitude":11.575421,"transportTypes":["SBAHN","UBAHN","BUS"]}]</default>
+        </entry>
+        <entry name="selectedIndex" type="Int">
+            <default>0</default>
+        </entry>
+        <entry name="geopsApiKey" type="String">
+            <default></default>
+        </entry>
+    </group>
+</kcfg>
