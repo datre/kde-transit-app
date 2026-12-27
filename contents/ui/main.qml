@@ -68,6 +68,7 @@ PlasmoidItem {
     property var lastViewportBounds: null
     property int lastViewportZoom: 14
     property int liveRequestId: 0
+    property var selectedVehicle: null
     readonly property string liveStatus: {
         if (!showMap)
             return ""
@@ -78,6 +79,14 @@ PlasmoidItem {
         if (liveVehicles.length === 0)
             return liveDebug.length > 0 ? liveDebug : "No vehicles in view"
         return liveVehicles.length === 1 ? "1 vehicle live" : liveVehicles.length + " vehicles live"
+    }
+
+    function selectVehicle(vehicle) {
+        selectedVehicle = vehicle
+    }
+
+    function deselectVehicle() {
+        selectedVehicle = null
     }
 
     function parseStops(text) {
@@ -111,6 +120,7 @@ PlasmoidItem {
         departuresShown = displayDepartureCap
         liveVehicles = []
         liveError = ""
+        selectedVehicle = null
         loadDepartures()
         loadNearbyStations()
         if (showMap && lastViewportBounds !== null)
@@ -263,6 +273,17 @@ PlasmoidItem {
             liveVehicles = vehicles
             if (vehicles.length === 0)
                 liveDebug = Transitous.lastDebugInfo || "API returned no usable legs"
+            // Keep the selected vehicle's data fresh, or deselect if it left the view.
+            if (selectedVehicle !== null) {
+                let stillThere = null
+                for (let i = 0; i < vehicles.length; i++) {
+                    if (vehicles[i].id === selectedVehicle.id) {
+                        stillThere = vehicles[i]
+                        break
+                    }
+                }
+                selectedVehicle = stillThere
+            }
         })
     }
 
@@ -671,7 +692,7 @@ PlasmoidItem {
                 Rectangle {
                     visible: root.showMap
                     Layout.fillWidth: true
-                    implicitHeight: 300
+                    implicitHeight: root.selectedVehicle !== null ? 480 : 300
                     radius: 16
                     color: "#20ffffff"
 
@@ -700,12 +721,127 @@ PlasmoidItem {
                         TransitMap {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
+                            Layout.preferredHeight: root.selectedVehicle !== null ? 250 : 250
                             centerLat: root.currentStop !== null ? root.currentStop.latitude : 48.137245
                             centerLon: root.currentStop !== null ? root.currentStop.longitude : 11.575421
                             stations: root.mapStations
                             vehicles: root.liveVehicles
+                            selectedVehicle: root.selectedVehicle
                             onViewportChanged: function(bounds, zoom) {
                                 root.updateBbox(bounds, zoom)
+                            }
+                            onVehicleClicked: function(vehicle) {
+                                root.selectVehicle(vehicle)
+                            }
+                            onBackgroundClicked: {
+                                root.deselectVehicle()
+                            }
+                        }
+
+                        // Vehicle detail panel — shown when a vehicle is selected.
+                        ColumnLayout {
+                            visible: root.selectedVehicle !== null
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 1
+                                color: "#30ffffff"
+                            }
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 8
+
+                                Rectangle {
+                                    Layout.preferredWidth: lineBadgeText.implicitWidth + 16
+                                    Layout.preferredHeight: 24
+                                    radius: 7
+                                    color: root.selectedVehicle !== null
+                                           ? Transit.vehicleStyle(root.selectedVehicle.type).color
+                                           : "transparent"
+
+                                    Text {
+                                        id: lineBadgeText
+                                        anchors.centerIn: parent
+                                        text: root.selectedVehicle !== null ? root.selectedVehicle.line : ""
+                                        color: "white"
+                                        font.pixelSize: 12
+                                        font.weight: Font.Bold
+                                    }
+                                }
+
+                                Text {
+                                    text: root.selectedVehicle !== null ? root.selectedVehicle.destination : ""
+                                    color: "white"
+                                    font.pixelSize: 14
+                                    font.weight: Font.DemiBold
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+
+                                Controls.ToolButton {
+                                    icon.name: "window-close-symbolic"
+                                    onClicked: root.deselectVehicle()
+                                    Accessible.name: "Close vehicle details"
+                                    Controls.ToolTip.visible: hovered
+                                    Controls.ToolTip.text: "Close"
+                                }
+                            }
+
+                            // Stop list: past stops dimmed, upcoming stops bright.
+                            // The current segment is highlighted so direction is clear.
+                            ListView {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: Math.min(contentHeight, 160)
+                                clip: true
+                                model: root.selectedVehicle !== null && root.selectedVehicle.stops
+                                       ? root.selectedVehicle.stops : []
+                                spacing: 2
+
+                                delegate: RowLayout {
+                                    id: stopRow
+                                    required property var modelData
+                                    required property int index
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    readonly property var vehicle: root.selectedVehicle
+                                    readonly property bool isPast: vehicle !== null && index < vehicle.segmentIndex
+                                    readonly property bool isCurrent: vehicle !== null &&
+                                        (index === vehicle.segmentIndex || index === vehicle.segmentIndex + 1)
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 8
+                                        Layout.preferredHeight: 8
+                                        radius: 4
+                                        color: stopRow.isPast ? "#90a4ae"
+                                             : (stopRow.isCurrent ? "#ffffff" : "#cbe7f3")
+                                        border.width: stopRow.isCurrent ? 2 : 0
+                                        border.color: stopRow.vehicle !== null
+                                            ? Transit.vehicleStyle(stopRow.vehicle.type).color
+                                            : "transparent"
+                                        opacity: stopRow.isPast ? 0.4 : 1.0
+                                    }
+
+                                    Text {
+                                        text: stopRow.modelData.name
+                                        color: stopRow.isPast ? "#78909c" : "white"
+                                        font.pixelSize: 12
+                                        font.weight: stopRow.isCurrent ? Font.DemiBold : Font.Normal
+                                        opacity: stopRow.isPast ? 0.5 : 1.0
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Text {
+                                        visible: stopRow.isCurrent
+                                        text: stopRow.index === stopRow.vehicle.segmentIndex ? "◀ here" : "next ▶"
+                                        color: "#cbe7f3"
+                                        font.pixelSize: 10
+                                    }
+                                }
                             }
                         }
                     }

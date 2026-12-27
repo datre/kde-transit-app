@@ -14,6 +14,7 @@ Item {
     property int startZoom: 14
     property var stations: []
     property var vehicles: []
+    property var selectedVehicle: null
 
     readonly property int minZoom: 11
     readonly property int maxZoom: 17
@@ -29,6 +30,8 @@ Item {
     readonly property int tileRows: Math.ceil(height / 256) + 2
 
     signal viewportChanged(var bounds, int zoom)
+    signal vehicleClicked(var vehicle)
+    signal backgroundClicked()
 
     function projectX(lon) {
         return Geo.lonToWorldX(lon, zoomLevel) - originX
@@ -92,17 +95,29 @@ Item {
 
     onCenterLatChanged: recenter()
     onCenterLonChanged: recenter()
-    onWorldXChanged: emitViewport()
-    onWorldYChanged: emitViewport()
-    onZoomLevelChanged: emitViewport()
+    onWorldXChanged: {
+        emitViewport()
+        routeCanvas.requestPaint()
+    }
+    onWorldYChanged: {
+        emitViewport()
+        routeCanvas.requestPaint()
+    }
+    onZoomLevelChanged: {
+        emitViewport()
+        routeCanvas.requestPaint()
+    }
     onWidthChanged: {
         clampCenter()
         emitViewport()
+        routeCanvas.requestPaint()
     }
     onHeightChanged: {
         clampCenter()
         emitViewport()
+        routeCanvas.requestPaint()
     }
+    onSelectedVehicleChanged: routeCanvas.requestPaint()
     Component.onCompleted: recenter()
 
     // Everything visible is rendered into frame, then rounded by the mask below.
@@ -150,10 +165,45 @@ Item {
             }
         }
 
+        // Route polyline for the selected vehicle, drawn under the markers.
+        Canvas {
+            id: routeCanvas
+            anchors.fill: parent
+            visible: map.selectedVehicle !== null && map.selectedVehicle.polyline !== null
+                     && map.selectedVehicle.polyline !== undefined
+            onPaint: {
+                var vehicle = map.selectedVehicle
+                if (vehicle === null || !vehicle.polyline)
+                    return
+                var ctx = getContext("2d")
+                ctx.reset()
+                var points = vehicle.polyline
+                if (points.length < 2)
+                    return
+                var style = Transit.vehicleStyle(vehicle.type)
+                ctx.strokeStyle = style.color
+                ctx.lineWidth = 3
+                ctx.lineCap = "round"
+                ctx.lineJoin = "round"
+                ctx.globalAlpha = 0.85
+                ctx.beginPath()
+                for (let i = 0; i < points.length; i++) {
+                    let px = map.projectX(points[i][1])
+                    let py = map.projectY(points[i][0])
+                    if (i === 0)
+                        ctx.moveTo(px, py)
+                    else
+                        ctx.lineTo(px, py)
+                }
+                ctx.stroke()
+            }
+        }
+
         Item {
             anchors.fill: parent
             clip: true
 
+            // Station markers (nearby stops).
             Repeater {
                 model: map.stations
 
@@ -195,31 +245,113 @@ Item {
                 }
             }
 
+            // Stop markers along the selected vehicle's route.
+            // Past stops are dimmed, the current segment is highlighted,
+            // upcoming stops are shown with full opacity — direction is clear
+            // from the fade gradient along the route.
+            Repeater {
+                id: routeStopRepeater
+                model: map.selectedVehicle !== null && map.selectedVehicle.stops
+                       ? map.selectedVehicle.stops : []
+
+                delegate: Item {
+                    id: routeStop
+                    required property var modelData
+                    required property int index
+
+                    readonly property var vehicle: map.selectedVehicle
+                    readonly property bool isPast: vehicle !== null && index < vehicle.segmentIndex
+                    readonly property bool isCurrent: vehicle !== null &&
+                        (index === vehicle.segmentIndex || index === vehicle.segmentIndex + 1)
+                    readonly property bool isEndpoint: index === 0 || index === routeStopRepeater.count - 1
+                    readonly property real dot: isCurrent ? 10 : (isEndpoint ? 8 : 6)
+
+                    x: map.projectX(modelData.longitude) - dot / 2
+                    y: map.projectY(modelData.latitude) - dot / 2
+                    width: dot
+                    height: dot
+                    visible: vehicle !== null
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: width / 2
+                        color: routeStop.isPast ? "#b0bec5"
+                             : (routeStop.isCurrent ? "#ffffff" : "#e8f1f6")
+                        border.width: routeStop.isCurrent ? 3 : 2
+                        border.color: routeStop.isPast ? "#90a4ae"
+                                    : (routeStop.isCurrent
+                                       ? Transit.vehicleStyle(routeStop.vehicle.type).color
+                                       : "#4f6f84")
+                        opacity: routeStop.isPast ? 0.5 : 1.0
+                    }
+
+                    // Show labels for endpoints and current segment stops.
+                    Rectangle {
+                        visible: routeStop.isEndpoint || routeStop.isCurrent
+                        x: routeStop.dot + 3
+                        y: routeStop.dot / 2 - height / 2
+                        width: stopLabel.implicitWidth + 8
+                        height: stopLabel.implicitHeight + 2
+                        radius: 4
+                        color: routeStop.isPast ? "#40ffffff" : "#e6ffffff"
+
+                        Text {
+                            id: stopLabel
+                            anchors.centerIn: parent
+                            text: routeStop.modelData.name
+                            color: routeStop.isPast ? "#78909c" : "#182735"
+                            font.pixelSize: 9
+                            font.weight: routeStop.isCurrent ? Font.DemiBold : Font.Normal
+                        }
+                    }
+                }
+            }
+
+            // Vehicle markers — clickable to select.
             Repeater {
                 model: map.vehicles
 
-                delegate: Rectangle {
+                delegate: Item {
                     id: vehicleMarker
                     required property var modelData
                     readonly property var style: Transit.vehicleStyle(modelData.type)
+                    readonly property bool isSelected: map.selectedVehicle !== null
+                        && map.selectedVehicle.id === modelData.id
 
                     x: map.projectX(modelData.longitude) - width / 2
                     y: map.projectY(modelData.latitude) - height / 2
                     width: vehicleLabel.implicitWidth + 10
                     height: 16
-                    radius: 5
-                    color: vehicleMarker.style.color
-                    border.width: modelData.delayMinutes > 0 ? 2 : 1
-                    border.color: modelData.delayMinutes > 0 ? "#ffd27a" : "#ffffff"
                     visible: x > -width && x < map.width && y > -height && y < map.height
 
-                    Text {
-                        id: vehicleLabel
-                        anchors.centerIn: parent
-                        text: vehicleMarker.modelData.line
-                        color: "white"
-                        font.pixelSize: 10
-                        font.weight: Font.Bold
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 5
+                        color: vehicleMarker.style.color
+                        border.width: vehicleMarker.isSelected ? 3
+                                     : (vehicleMarker.modelData.delayMinutes > 0 ? 2 : 1)
+                        border.color: vehicleMarker.isSelected ? "#ffffff"
+                                    : (vehicleMarker.modelData.delayMinutes > 0 ? "#ffd27a" : "#ffffff")
+
+                        Text {
+                            id: vehicleLabel
+                            anchors.centerIn: parent
+                            text: vehicleMarker.modelData.line
+                            color: "white"
+                            font.pixelSize: 10
+                            font.weight: Font.Bold
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        // Expand the touch target a bit for easier tapping.
+                        anchors.margins: -6
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function(mouse) {
+                            mouse.accepted = true
+                            map.vehicleClicked(vehicleMarker.modelData)
+                        }
                     }
                 }
             }
@@ -235,19 +367,35 @@ Item {
             property real lastX: 0
             property real lastY: 0
             property real wheelTotal: 0
+            property real pressX: 0
+            property real pressY: 0
+            property bool dragged: false
 
             onPressed: function(mouse) {
                 lastX = mouse.x
                 lastY = mouse.y
+                pressX = mouse.x
+                pressY = mouse.y
+                dragged = false
             }
             onPositionChanged: function(mouse) {
                 if (!pressed)
+                    return
+                // Track whether this is a drag or a click.
+                if (Math.abs(mouse.x - pressX) > 5 || Math.abs(mouse.y - pressY) > 5)
+                    dragged = true
+                if (!dragged)
                     return
                 map.worldX -= mouse.x - lastX
                 map.worldY -= mouse.y - lastY
                 lastX = mouse.x
                 lastY = mouse.y
                 map.clampCenter()
+            }
+            onReleased: function(mouse) {
+                // A click without drag on empty space deselects the vehicle.
+                if (!dragged)
+                    map.backgroundClicked()
             }
             onDoubleClicked: function(mouse) {
                 map.zoomAt(1, mouse.x, mouse.y)

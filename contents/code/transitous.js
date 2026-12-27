@@ -203,7 +203,7 @@ function pointAtDistance(points, cum, distance) {
 // ---------------------------------------------------------------------------
 
 // Build the full stop sequence for a leg: [from, ...intermediateStops, to].
-// Each entry is {latitude, longitude, arrivalMs, departureMs}.
+// Each entry is {name, latitude, longitude, arrivalMs, departureMs}.
 // Times are read from each place first, then fall back to leg-level times
 // for the first and last stop. Stops with missing coordinates are skipped.
 function legStopSequence(leg) {
@@ -232,6 +232,7 @@ function legStopSequence(leg) {
         if (i === raw.length - 1 && isNaN(arrMs))
             arrMs = legArrMs
         stops.push({
+            name: raw[i].name || "",
             latitude: coords.latitude,
             longitude: coords.longitude,
             arrivalMs: arrMs,
@@ -296,9 +297,9 @@ function legVehiclePosition(leg, trip, nowMs) {
     var lat = 0
     var lon = 0
     var onPath = false
+    var path = legPolyline(leg)
 
     // Try to interpolate along the legGeometry polyline.
-    var path = legPolyline(leg)
     if (path !== null) {
         var cum = cumulativeDistances(path)
         var fromAlong = nearestDistanceOnPath(path, cum, fromStop.latitude, fromStop.longitude)
@@ -340,16 +341,24 @@ function legVehiclePosition(leg, trip, nowMs) {
 
     var mode = mapMode(leg.mode || (trip && trip.mode))
     var line = leg.routeShortName || leg.displayName || (trip && trip.routeShortName) || ""
+    var destination = leg.headsign || (trip && trip.headsign)
+        || (leg.to && leg.to.name) || ""
 
     return {
         id: (trip && trip.id ? trip.id : "") + ":" + (leg.from && leg.from.stopId ? leg.from.stopId : ""),
         line: String(line),
         type: mode,
+        destination: String(destination),
         latitude: lat,
         longitude: lon,
         delayMinutes: delayMinutes,
         cancelled: false,
-        realtime: !!leg.realtime || !!(trip && trip.realtime)
+        realtime: !!leg.realtime || !!(trip && trip.realtime),
+        // Full route data for the selection detail view.
+        polyline: path,
+        stops: stops,
+        segmentIndex: segIndex,
+        segmentFraction: fraction
     }
 }
 
