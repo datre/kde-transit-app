@@ -10,13 +10,13 @@ A Plasma 6 widget with the same structure and look as [Skycast Weather](../kde-w
 - Line badges coloured by transport type, delay badges (on time / late / early / cancelled / planned), platform and disruption notes.
 - Regional buses outside Munich city (e.g. lines 217/220/221 at Unterhaching) via the MVV EFA endpoint, queried directly — no proxy needed.
 - Live map (toggle in settings, default on) with nearby stops, pan/zoom and a recenter button.
-- Live vehicle positions for **all transport modes** (S-Bahn, U-Bahn, tram, bus) via [Transitous](https://transitous.org) — free, no API key needed. Positions are estimated from realtime schedule data and refresh every 20 seconds.
+- Live vehicle positions for **all transport modes** (S-Bahn, U-Bahn, tram, bus) via [Transitous](https://transitous.org) — free, no API key needed. Positions are estimated from realtime schedule data and refresh every 30 seconds. Click a vehicle to see its line, destination, stop sequence and track line.
 
 ## Data sources
 
 - **Departures, delays and stops:** the MVG (Münchner Verkehrsgesellschaft) API that mvg.de uses. It is not a documented public API, so it can change without notice.
 - **Regional buses:** MVV's EFA departure monitor endpoint (`efa-alt.mvv-muenchen.de`). Same stop IDs as MVG. The endpoint is undocumented and unofficial; MVV's official API is closed beta. MVG entries win for lines it knows (they carry realtime data), and EFA adds only the lines MVG does not have.
-- **Live vehicle positions:** [Transitous](https://transitous.org) (`api.transitous.org`), a free community-run MOTIS-based routing API that aggregates GTFS-RT data. No API key required. Positions are interpolated from realtime stop times along each trip leg's geometry — estimated, not raw GPS. Covers all modes: S-Bahn, U-Bahn, tram and bus.
+- **Live vehicle positions:** [Transitous](https://transitous.org) (`api.transitous.org`), a free community-run MOTIS-based routing API that aggregates GTFS-RT data. No API key required. Each `/map/trips` response describes one hop between two consecutive stops of a trip, with that hop's track geometry, so a vehicle is placed by interpolating along its hop between the hop's stops — estimated, not raw GPS, but always on the track. Selecting a vehicle stitches all of that trip's hops from the same response into its full stop sequence and track line, so no extra request is needed. Covers all modes: S-Bahn, U-Bahn, tram and bus; long-distance services (ICE, FlixBus, flights) are filtered out.
 - **Map:** © OpenStreetMap contributors, from tile.openstreetmap.org. Tile requests send an identifying User-Agent, as the [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) requires. For a public release, use a commercial tile provider instead (see `tileUrl` in `contents/code/geo.js`).
 
 ## Requirements
@@ -54,7 +54,7 @@ Or use the included update script to upgrade an existing installation and restar
 - The trash icon removes the selected stop.
 - Departures refresh every 30 seconds, and relative times update every 15 seconds.
 - The departure list shows 12 entries initially, picked round-robin per line so infrequent buses stay visible. Click **Show more** to expand by 12 more.
-- When the map is enabled (default on), drag to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop. Live vehicle positions refresh every 20 seconds.
+- When the map is enabled (default on), drag to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop. Live vehicle positions refresh every 30 seconds.
 - To toggle the map, right-click the widget, choose **Configure…**, and open **General**.
 
 ## Adding other networks
@@ -70,4 +70,5 @@ Each callback is called as `onDone(error, result)`. Stops are objects with `netw
 ## Development
 
 - `node --test tests/` runs the unit tests for the map projection, MVG/MVV/Transitous parsing, polyline decoding, and tile encoding.
+- `node tools/verify-parse.mjs` replays a saved `/map/trips` response (drop one in as `sample-live.json`) through the real parser to check that vehicles land on their tracks.
 - `qmllint6 -I /usr/lib64/qt6/qml contents/ui/*.qml contents/config/config.qml` lints the QML. The `Plasmoid.configuration` warnings it reports are expected, because `kcfg` keys only exist at runtime.

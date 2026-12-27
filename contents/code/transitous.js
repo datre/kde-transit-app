@@ -8,35 +8,53 @@
 // API: GET https://api.transitous.org/api/v5/map/trips?min={lat},{lon}&max={lat},{lon}&zoom={z}&startTime={iso}&endTime={iso}
 //
 // Response format (verified against live API):
-//   Flat array of trip entries. Each entry is a complete trip leg:
+//   Flat array of entries. IMPORTANT: one entry is ONE HOP between two
+//   consecutive stops of a trip — not the whole trip. A single trip usually
+//   produces ~7 entries (one per hop) in the response:
 //   {
 //     trips: [{tripId, displayName}],
 //     mode: "BUS" | "TRAM" | "SUBWAY" | "SUBURBAN" | ...,
-//     distance: meters,
+//     routeColor: "325868" (hex, no leading #),
+//     distance: total trip distance in meters (NOT the hop length),
 //     from: {name, stopId, lat, lon},
 //     to: {name, stopId, lat, lon},
-//     departure, arrival: ISO timestamps (leg level),
+//     departure, arrival: ISO timestamps of this hop,
 //     scheduledDeparture, scheduledArrival: ISO timestamps,
 //     realTime: bool,
-//     polyline: "encoded google polyline string"  ← full route geometry
+//     polyline: encoded polyline of THIS HOP only
 //   }
 //
-// There are NO intermediateStops in this response. Each entry spans the full
-// trip from origin to destination. The polyline gives the exact route shape.
+// The polyline is encoded with 5 decimal places (factor 1e5), not the
+// Google-standard 1e6. Decoding with the wrong factor shifts every point by an
+// order of magnitude, which puts all vehicles and track lines far off the map.
+// `decodeWithBestPrecision` validates the decoded start point against the
+// entry's `from` place, so a different precision would be detected instead of
+// silently misplacing vehicles.
 //
-// Position estimation: interpolate along the polyline by time fraction.
-// Since intermediate stop times are unknown, this is approximate (doesn't
-// account for dwell times), but the vehicle always stays ON the track shape.
-// For accurate stop-level positions, trip details are fetched on demand from
-// /api/v6/trip?tripId=... and cached by the caller.
+// Position estimation: exactly one hop per trip covers `now`, so filtering
+// entries to `departure <= now <= arrival` yields one position per vehicle.
+// Within the hop, the position is interpolated along the hop polyline between
+// the projected positions of `from` and `to`, so the vehicle always stays ON
+// the track shape.
+//
+// Selecting a vehicle needs no extra request: tripRoute() stitches the trip's
+// hops from the same response into its full track line and stop sequence.
 
 var BASE_URL = "https://api.transitous.org/api/v5/map/trips"
-var TRIP_URL = "https://api.transitous.org/api/v6/trip"
 var USER_AGENT = "TransitBoard-KDE/1.0 (https://github.com/datre/kde-transit-app)"
 // How far ahead/behind the current time to look for active trips (ms).
 var TIME_WINDOW_MS = 30 * 60000
+// Zoom level asked of the API regardless of the on-screen zoom: below 12 MOTIS
+// only reports long-distance services.
+var MIN_API_ZOOM = 12
+var MAX_API_ZOOM = 16
 // Diagnostic info from the last parse, shown in the UI.
 var lastDebugInfo = ""
+
+// Accessor for tooling and tests; the UI reads `lastDebugInfo` directly.
+function debugInfo() {
+    return lastDebugInfo
+}
 
 // Cache of decoded polylines keyed by the encoded string. Route geometry
 // doesn't change between polls (or often for weeks), so decoding once and
@@ -48,6 +66,12 @@ var POLYLINE_CACHE_MAX = 500
 
 // Cache of cumulative distances keyed by the same encoded string.
 var cumDistCache = {}
+
+// Decimal places a polyline may have been encoded with, most likely first.
+// Transitous/MOTIS uses 5; 6 is the Google default and kept as a fallback so a
+// feed change cannot silently push every vehicle off the map.
+var POLYLINE_PRECISIONS = [5, 6, 7]
+var PREFERRED_PRECISION = 5
 
 // Map MOTIS transit modes to our internal vehicle type keys.
 function mapMode(mode) {
@@ -68,12 +92,15 @@ function mapMode(mode) {
     return m
 }
 
-// Modes we actually want to show on the map (skip airplanes, etc.).
+// Modes we actually want to show on the map. Long-distance services (coaches,
+// high-speed and night trains, planes) are excluded: they run for hours, so
+// they always pass the time filter and would dominate the map with vehicles
+// far outside the viewport.
 function isDisplayMode(mode) {
     var m = String(mode || "").toUpperCase()
     return m === "BUS" || m === "TRAM" || m === "SUBWAY" || m === "SUBURBAN"
-        || m === "REGIONAL_RAIL" || m === "REGIONAL" || m === "COACH"
-        || m === "LIGHT_RAIL" || m === "METRO" || m === "FERRY"
+        || m === "REGIONAL_RAIL" || m === "REGIONAL" || m === "LIGHT_RAIL"
+        || m === "METRO" || m === "FERRY"
 }
 
 // Parse an ISO 8601 timestamp to milliseconds. Returns NaN on failure.
@@ -138,10 +165,44 @@ function decodePolyline(encoded, precision) {
     return points
 }
 
+// Decode a polyline trying every plausible precision and keeping the one whose
+// first point best matches the reference place (`entry.from`). Transitous uses
+// 5 decimals while Google's reference implementation uses 6, and decoding with
+// the wrong factor is silent — every point lands thousands of kilometres away.
+// Returns the points array, or null when nothing decodes.
+var lastPolylinePrecision = 0
+
+function decodeWithBestPrecision(encoded, ref) {
+    var best = null
+    var bestGap = Infinity
+    for (var i = 0; i < POLYLINE_PRECISIONS.length; i++) {
+        var precision = POLYLINE_PRECISIONS[i]
+        var points = decodePolyline(encoded, precision)
+        if (points.length < 2)
+            continue
+        var gap
+        if (ref !== null) {
+            var dLat = points[0][0] - ref.latitude
+            var dLon = (points[0][1] - ref.longitude) * Math.cos(ref.latitude * Math.PI / 180)
+            gap = Math.sqrt(dLat * dLat + dLon * dLon)
+        } else {
+            // Without a reference point, prefer the documented precision.
+            gap = precision === PREFERRED_PRECISION ? 0 : 1
+        }
+        if (gap < bestGap) {
+            bestGap = gap
+            best = points
+            lastPolylinePrecision = precision
+        }
+    }
+    return best
+}
+
 // Extract the route polyline from a map/trips entry.
-// The field is `polyline` (encoded string directly on the entry).
-// Also handles legGeometry.points and geometry.points for /trip responses.
-// Results are cached by the encoded string since route geometry is stable.
+// `polyline` is an encoded string directly on the entry and covers the hop
+// between `from` and `to`. Also handles legGeometry.points and geometry.points
+// for /trip responses. Results are cached by the encoded string since route
+// geometry is stable between polls.
 function entryPolyline(entry) {
     var encoded = null
     if (typeof entry.polyline === "string")
@@ -157,10 +218,8 @@ function entryPolyline(entry) {
     if (polylineCache[encoded] !== undefined)
         return polylineCache[encoded]
 
-    var points = decodePolyline(encoded, 6)
-    if (points.length < 2)
-        points = decodePolyline(encoded, 5)
-    if (points.length < 2)
+    var points = decodeWithBestPrecision(encoded, placeCoords(entry.from))
+    if (points === null)
         return null
 
     // Store in cache, evicting oldest if full.
@@ -248,150 +307,220 @@ function nearestDistanceOnPath(points, cum, lat, lon) {
 }
 
 // ---------------------------------------------------------------------------
-// Vehicle position from a map/trips entry
+// Per-trip hop index
 // ---------------------------------------------------------------------------
-
-// Estimate the position of a vehicle from a /map/trips entry at time nowMs.
-// Interpolates along the entry's polyline by time fraction between departure
-// and arrival. Since intermediate stops are unknown, this is approximate but
-// always follows the track shape.
 //
-// If cached trip details (with intermediate stop times) are provided via
-// `cachedStops`, uses those for segment-accurate positioning instead.
-//
-// Returns {vehicle, routeData} or null if the trip is not active at nowMs.
-function entryVehiclePosition(entry, nowMs, cachedStops) {
-    var depMs = parseTime(entry.departure || entry.startTime)
-    var arrMs = parseTime(entry.arrival || entry.endTime)
-    if (isNaN(depMs) || isNaN(arrMs))
-        return null
-    if (nowMs < depMs || nowMs > arrMs)
-        return null
+// A /map/trips response lists every hop of every trip that touches the
+// requested area and time window, which is exactly the data needed to rebuild
+// a trip: its full track line (concatenated hop polylines) and its stop
+// sequence with times (hop boundaries). The index keeps those hops for the
+// current response so selecting a vehicle needs no extra request.
 
-    var mode = mapMode(entry.mode)
-    if (!isDisplayMode(entry.mode))
-        return null
+// tripId -> {mode, line, color, hops: [{...,encoded}]}, sorted by departure.
+var tripIndex = {}
+// tripId -> {polyline, stops}; bounded, built on demand by tripRoute().
+var tripRouteCache = {}
+var tripRouteCacheKeys = []
+var TRIP_ROUTE_CACHE_MAX = 60
 
-    var path = entryPolyline(entry)
-    var from = placeCoords(entry.from)
-    var to = placeCoords(entry.to)
-    if (from === null || to === null)
-        return null
-
-    var fraction = (arrMs > depMs) ? (nowMs - depMs) / (arrMs - depMs) : 0
-    fraction = Math.max(0, Math.min(1, fraction))
-
-    var lat = 0
-    var lon = 0
-    var segIndex = 0
-    var stops = null
-
-    if (cachedStops && cachedStops.length >= 2) {
-        // Use cached stop sequence for segment-accurate positioning.
-        stops = cachedStops
-        for (var i = 0; i < stops.length - 1; i++) {
-            var sDep = stops[i].departureMs
-            var sArr = stops[i + 1].arrivalMs
-            if (isNaN(sDep))
-                sDep = stops[i].arrivalMs
-            if (isNaN(sArr))
-                sArr = stops[i + 1].departureMs
-            if (isNaN(sDep) || isNaN(sArr))
-                continue
-            if (nowMs >= sDep && nowMs <= sArr) {
-                segIndex = i
-                var segFrac = (sArr > sDep) ? (nowMs - sDep) / (sArr - sDep) : 0
-                segFrac = Math.max(0, Math.min(1, segFrac))
-                if (path !== null) {
-                    // Interpolate along the polyline between the two stops.
-                    var cum = entryCumulativeDistances(entry, path)
-                    var fromAlong = nearestDistanceOnPath(path, cum, stops[i].latitude, stops[i].longitude)
-                    var toAlong = nearestDistanceOnPath(path, cum, stops[i + 1].latitude, stops[i + 1].longitude)
-                    if (!isNaN(fromAlong) && !isNaN(toAlong) && toAlong >= fromAlong) {
-                        var total = cum[cum.length - 1]
-                        var targetAlong = fromAlong + (toAlong - fromAlong) * segFrac
-                        var pt = pointAtFraction(path, cum, total > 0 ? targetAlong / total : 0)
-                        if (pt !== null) {
-                            lat = pt[0]
-                            lon = pt[1]
-                            fraction = segFrac
-                            return buildResult(entry, mode, lat, lon, depMs, arrMs,
-                                path, stops, segIndex, fraction)
-                        }
-                    }
-                }
-                // Fall back to straight line between the two stops.
-                lat = stops[i].latitude + (stops[i + 1].latitude - stops[i].latitude) * segFrac
-                lon = stops[i].longitude + (stops[i + 1].longitude - stops[i].longitude) * segFrac
-                return buildResult(entry, mode, lat, lon, depMs, arrMs,
-                    path, stops, segIndex, segFrac)
-            }
-        }
-        // Not between any stops — might be dwelling. Fall through to polyline.
-    }
-
-    // Default: interpolate along the full polyline by time fraction.
-    if (path !== null) {
-        var cum2 = entryCumulativeDistances(entry, path)
-        var pt2 = pointAtFraction(path, cum2, fraction)
-        if (pt2 !== null) {
-            lat = pt2[0]
-            lon = pt2[1]
-        } else {
-            lat = from.latitude + (to.latitude - from.latitude) * fraction
-            lon = from.longitude + (to.longitude - from.longitude) * fraction
-        }
-    } else {
-        lat = from.latitude + (to.latitude - from.latitude) * fraction
-        lon = from.longitude + (to.longitude - from.longitude) * fraction
-    }
-
-    // Build a minimal 2-stop sequence from from/to for the detail view.
-    stops = [
-        { name: entry.from.name || "", latitude: from.latitude, longitude: from.longitude,
-          arrivalMs: NaN, departureMs: depMs },
-        { name: entry.to.name || "", latitude: to.latitude, longitude: to.longitude,
-          arrivalMs: arrMs, departureMs: NaN }
-    ]
-
-    return buildResult(entry, mode, lat, lon, depMs, arrMs, path, stops, 0, fraction)
+function hopKey(entry) {
+    var tripId = ""
+    if (Array.isArray(entry.trips) && entry.trips.length > 0)
+        tripId = entry.trips[0].tripId || ""
+    if (tripId.length > 0)
+        return tripId
+    // No trip id: fall back to the line plus its endpoints.
+    return String(entry.mode) + "|" + String(entry.routeShortName || "")
+        + "|" + ((entry.from && entry.from.name) || "")
+        + "|" + ((entry.to && entry.to.name) || "")
 }
 
-function buildResult(entry, mode, lat, lon, depMs, arrMs, path, stops, segIndex, fraction) {
-    var tripId = ""
-    var displayName = ""
-    if (Array.isArray(entry.trips) && entry.trips.length > 0) {
-        tripId = entry.trips[0].tripId || ""
-        displayName = entry.trips[0].displayName || ""
+// Build the hop index for one /map/trips response. Entries that cannot be
+// placed (no times or no coordinates) are dropped here.
+function buildTripIndex(entries) {
+    var index = {}
+    for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i]
+        if (!entry || !isDisplayMode(entry.mode))
+            continue
+        var depMs = parseTime(entry.departure)
+        var arrMs = parseTime(entry.arrival)
+        if (isNaN(depMs) || isNaN(arrMs))
+            continue
+        var from = placeCoords(entry.from)
+        var to = placeCoords(entry.to)
+        if (from === null || to === null)
+            continue
+        var encoded = ""
+        if (typeof entry.polyline === "string")
+            encoded = entry.polyline
+        else if (entry.legGeometry && entry.legGeometry.points)
+            encoded = entry.legGeometry.points
+
+        var key = hopKey(entry)
+        if (index[key] === undefined) {
+            index[key] = {
+                tripId: key,
+                mode: mapMode(entry.mode),
+                line: String(entry.routeShortName
+                    || (entry.trips && entry.trips[0] && entry.trips[0].displayName) || ""),
+                color: entry.routeColor ? "#" + String(entry.routeColor) : "",
+                hops: []
+            }
+        }
+        index[key].hops.push({
+            depMs: depMs,
+            arrMs: arrMs,
+            schedDepMs: parseTime(entry.scheduledDeparture),
+            realtime: !!entry.realTime,
+            fromName: (entry.from && entry.from.name) || "",
+            fromLat: from.latitude,
+            fromLon: from.longitude,
+            toName: (entry.to && entry.to.name) || "",
+            toLat: to.latitude,
+            toLon: to.longitude,
+            encoded: encoded
+        })
     }
-    var line = entry.routeShortName || displayName || ""
-    var destination = entry.headsign || (entry.to && entry.to.name) || ""
-    var delayMinutes = 0
-    var schedDep = parseTime(entry.scheduledDeparture)
-    if (!isNaN(schedDep) && !isNaN(depMs))
-        delayMinutes = Math.round((depMs - schedDep) / 60000)
+    // Hops must be in travel order for stitching and stop times.
+    for (var tripId in index) {
+        index[tripId].hops.sort(function (a, b) {
+            return a.depMs - b.depMs
+        })
+    }
+    return index
+}
+
+// Position of a vehicle on one hop at time nowMs. Interpolates along the hop
+// polyline between the projected positions of the hop's two stops.
+function vehicleForHop(group, hop, nowMs) {
+    var span = hop.arrMs - hop.depMs
+    var fraction = span > 0 ? (nowMs - hop.depMs) / span : 0
+    fraction = Math.max(0, Math.min(1, fraction))
+
+    var path = hop.encoded ? entryPolyline({ polyline: hop.encoded, from: {
+        lat: hop.fromLat, lon: hop.fromLon } }) : null
+
+    var lat = hop.fromLat
+    var lon = hop.fromLon
+    if (path !== null) {
+        var cum = entryCumulativeDistances({ polyline: hop.encoded }, path)
+        var total = cum[cum.length - 1]
+        var fromAlong = nearestDistanceOnPath(path, cum, hop.fromLat, hop.fromLon)
+        var toAlong = nearestDistanceOnPath(path, cum, hop.toLat, hop.toLon)
+        var target = (!isNaN(fromAlong) && !isNaN(toAlong) && toAlong > fromAlong)
+            ? fromAlong + (toAlong - fromAlong) * fraction
+            : total * fraction
+        var pt = pointAtFraction(path, cum, total > 0 ? target / total : 0)
+        if (pt !== null) {
+            lat = pt[0]
+            lon = pt[1]
+        }
+    } else {
+        lat = hop.fromLat + (hop.toLat - hop.fromLat) * fraction
+        lon = hop.fromLon + (hop.toLon - hop.fromLon) * fraction
+    }
 
     var vehicle = {
-        id: tripId,
-        tripId: tripId,
-        line: String(line),
-        type: mode,
-        destination: String(destination),
+        id: group.tripId,
+        tripId: group.tripId,
+        line: group.line,
+        type: group.mode,
+        // This hop only knows the next stop; tripRoute() fills in the terminus.
+        destination: hop.toName,
+        nextStop: hop.toName,
+        color: group.color,
         latitude: lat,
         longitude: lon,
-        delayMinutes: delayMinutes,
+        delayMinutes: isNaN(hop.schedDepMs) ? 0 : Math.round((hop.depMs - hop.schedDepMs) / 60000),
         cancelled: false,
-        realtime: !!entry.realTime
+        realtime: hop.realtime
     }
 
     var routeData = {
         polyline: path,
-        stops: stops,
-        segmentIndex: segIndex,
+        stops: [
+            { name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
+              arrivalMs: NaN, departureMs: hop.depMs },
+            { name: hop.toName, latitude: hop.toLat, longitude: hop.toLon,
+              arrivalMs: hop.arrMs, departureMs: NaN }
+        ],
+        segmentIndex: 0,
         segmentFraction: fraction
     }
-
     return { vehicle: vehicle, routeData: routeData }
+}
+
+// Full track line and stop sequence of one trip, stitched from the hops of the
+// current response. Returns {polyline, stops, destination} or null when the
+// trip is unknown. `stops` entries carry arrivalMs/departureMs as used by the
+// detail panel.
+function tripRoute(tripId) {
+    var group = tripIndex[tripId]
+    if (group === undefined)
+        return null
+    if (tripRouteCache[tripId] !== undefined)
+        return tripRouteCache[tripId]
+
+    var points = []
+    var stops = []
+    for (var i = 0; i < group.hops.length; i++) {
+        var hop = group.hops[i]
+        var hopPoints = hop.encoded
+            ? entryPolyline({ polyline: hop.encoded, from: { lat: hop.fromLat, lon: hop.fromLon } })
+            : null
+        if (hopPoints === null)
+            hopPoints = [[hop.fromLat, hop.fromLon], [hop.toLat, hop.toLon]]
+        for (var k = 0; k < hopPoints.length; k++) {
+            var point = hopPoints[k]
+            if (points.length > 0) {
+                var last = points[points.length - 1]
+                if (Math.abs(last[0] - point[0]) < 1e-7 && Math.abs(last[1] - point[1]) < 1e-7)
+                    continue
+            }
+            points.push([point[0], point[1]])
+        }
+        if (stops.length === 0) {
+            stops.push({
+                name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
+                arrivalMs: NaN, departureMs: hop.depMs
+            })
+        } else if (stops[stops.length - 1].name !== hop.fromName) {
+            // Hop starts at a stop we have not recorded yet (data gap).
+            stops.push({
+                name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
+                arrivalMs: NaN, departureMs: hop.depMs
+            })
+        } else {
+            // Departure from this stop is when this hop leaves it.
+            stops[stops.length - 1].departureMs = hop.depMs
+        }
+        if (stops[stops.length - 1].name === hop.toName) {
+            // Same stop reported as both arrival and departure of the next hop.
+            stops[stops.length - 1].arrivalMs = hop.arrMs
+        } else {
+            stops.push({
+                name: hop.toName, latitude: hop.toLat, longitude: hop.toLon,
+                arrivalMs: hop.arrMs, departureMs: NaN
+            })
+        }
+    }
+
+    var route = {
+        polyline: points,
+        stops: stops,
+        destination: (stops.length > 0 ? stops[stops.length - 1].name : ""),
+        type: group.mode,
+        line: group.line
+    }
+
+    if (tripRouteCacheKeys.length >= TRIP_ROUTE_CACHE_MAX) {
+        var oldest = tripRouteCacheKeys.shift()
+        delete tripRouteCache[oldest]
+    }
+    tripRouteCache[tripId] = route
+    tripRouteCacheKeys.push(tripId)
+    return route
 }
 
 // ---------------------------------------------------------------------------
@@ -405,10 +534,15 @@ function fetchVehicles(bounds, zoom, onDone) {
     var startTime = new Date(now.getTime() - TIME_WINDOW_MS / 2).toISOString()
     var endTime = new Date(now.getTime() + TIME_WINDOW_MS / 2).toISOString()
 
+    // MOTIS filters by zoom level: low zoom returns only long-distance
+    // services, which this map does not display. Ask for local detail even
+    // when the map itself is zoomed far out.
+    var apiZoom = Math.max(MIN_API_ZOOM, Math.min(MAX_API_ZOOM, Math.round(zoom)))
+
     var url = BASE_URL
         + "?min=" + bounds.minLat + "," + bounds.minLon
         + "&max=" + bounds.maxLat + "," + bounds.maxLon
-        + "&zoom=" + zoom
+        + "&zoom=" + apiZoom
         + "&startTime=" + encodeURIComponent(startTime)
         + "&endTime=" + encodeURIComponent(endTime)
 
@@ -422,7 +556,7 @@ function fetchVehicles(bounds, zoom, onDone) {
         }
         try {
             var data = JSON.parse(xhr.responseText)
-            var result = parseResponse(data, Date.now())
+            var result = parseResponse(data, Date.now(), bounds)
             onDone(null, result.vehicles, result.routeData)
         } catch (error) {
             onDone(error, [], {})
@@ -436,14 +570,15 @@ function fetchVehicles(bounds, zoom, onDone) {
 // Parse the /map/trips response. The response is a flat array of trip entries.
 // Also handles {trips: [...]} wrapping for robustness.
 // Returns {vehicles: [...], routeData: {tripId: {...}}}.
-function parseResponse(data, nowMs) {
+function parseResponse(data, nowMs, bounds) {
     var vehicles = []
     var routeData = {}
-    var seen = {}
     var total = 0
+    var withPolyline = 0
     var skippedMode = 0
     var skippedTime = 0
-    var withPolyline = 0
+    var skippedOutside = 0
+    var inView = 0
 
     var entries = []
     if (Array.isArray(data)) {
@@ -454,145 +589,89 @@ function parseResponse(data, nowMs) {
         entries = data.legs
     }
 
+    // Flatten nested {trips: [{legs: [...]}]} wrappers if the API ever uses them.
+    var flat = []
     for (var i = 0; i < entries.length; i++) {
         var entry = entries[i]
+        if (!entry)
+            continue
         total++
-        if (entry && entry.polyline)
+        if (entry.polyline)
             withPolyline++
-
-        // Handle nested {trips: [{legs: [...]}]} wrapping.
-        if (entry && Array.isArray(entry.legs)) {
-            for (var j = 0; j < entry.legs.length; j++) {
-                processEntry(entry.legs[j], entry)
-            }
+        if (Array.isArray(entry.legs)) {
+            for (var j = 0; j < entry.legs.length; j++)
+                flat.push(Object.assign({}, entry.legs[j], { trips: entry.legs[j].trips || entry.trips }))
         } else {
-            processEntry(entry, null)
+            flat.push(entry)
         }
     }
 
-    function processEntry(entry, parentTrip) {
-        if (!entry)
-            return
-        // Merge parent trip info if this is a nested leg.
-        if (parentTrip && !entry.trips && parentTrip.trips)
-            entry = Object.assign({}, parentTrip, entry)
+    var index = buildTripIndex(flat)
+    tripIndex = index
+    // Route geometries cached for the previous response are still valid
+    // (geometry is stable), but stop times are not, so drop the stitched
+    // routes and rebuild them from the fresh hops.
+    tripRouteCache = {}
+    tripRouteCacheKeys = []
 
-        if (!isDisplayMode(entry.mode)) {
-            skippedMode++
-            return
+    for (var key in index) {
+        var group = index[key]
+        var hops = group.hops
+        var active = null
+        for (var h = 0; h < hops.length; h++) {
+            if (nowMs >= hops[h].depMs && nowMs <= hops[h].arrMs) {
+                active = hops[h]
+                break
+            }
         }
-
-        var result = entryVehiclePosition(entry, nowMs, null)
-        if (result === null) {
+        if (active === null) {
+            // Between hops (dwell) or the trip is not running now.
             skippedTime++
-            return
+            continue
+        }
+        var result = vehicleForHop(group, active, nowMs)
+        var vehicle = result.vehicle
+
+        if (bounds) {
+            var positional = insideBounds(vehicle.latitude, vehicle.longitude, bounds, 0.25)
+            if (!positional) {
+                skippedOutside++
+                continue
+            }
+            inView++
         }
 
-        var vehicle = result.vehicle
-        // Deduplicate by tripId — each trip should appear once.
-        if (vehicle.id && seen[vehicle.id])
-            return
-        if (vehicle.id)
-            seen[vehicle.id] = true
         vehicles.push(vehicle)
         routeData[vehicle.id] = result.routeData
     }
 
-    lastDebugInfo = total + " entries, " + vehicles.length + " shown, "
-        + withPolyline + " polylines, "
-        + skippedMode + " skipped-mode, "
-        + skippedTime + " inactive"
+    // Count entries whose mode is not a local transit mode, for diagnostics.
+    for (var m = 0; m < flat.length; m++) {
+        if (!isDisplayMode(flat[m].mode))
+            skippedMode++
+    }
+
+    var parts = [total + " entries", vehicles.length + " vehicles"]
+    if (bounds)
+        parts.push(inView + " in view")
+    parts.push(withPolyline + " polylines")
+    if (skippedMode > 0)
+        parts.push(skippedMode + " other modes")
+    if (skippedTime > 0)
+        parts.push(skippedTime + " not running")
+    if (skippedOutside > 0)
+        parts.push(skippedOutside + " off-screen")
+    parts.push("prec " + lastPolylinePrecision)
+    lastDebugInfo = parts.join(", ")
 
     return { vehicles: vehicles, routeData: routeData }
 }
 
-// ---------------------------------------------------------------------------
-// On-demand trip details (full stop sequence from /api/v6/trip)
-// ---------------------------------------------------------------------------
-
-// Fetch full details for a single trip: complete stop sequence with times.
-// onDone(error, stops) where stops is [{name, latitude, longitude, arrivalMs, departureMs}].
-function fetchTripDetails(tripId, onDone) {
-    if (!tripId) {
-        onDone(new Error("No tripId"), null)
-        return
-    }
-    var url = TRIP_URL + "?tripId=" + encodeURIComponent(tripId)
-    var xhr = new XMLHttpRequest()
-    xhr.onreadystatechange = function() {
-        if (xhr.readyState !== 4)
-            return
-        if (xhr.status !== 200) {
-            onDone(new Error("HTTP " + xhr.status), null)
-            return
-        }
-        try {
-            var data = JSON.parse(xhr.responseText)
-            onDone(null, parseTripStops(data))
-        } catch (error) {
-            onDone(error, null)
-        }
-    }
-    xhr.open("GET", url)
-    xhr.setRequestHeader("User-Agent", USER_AGENT)
-    xhr.send()
-}
-
-// Parse the /trip response into a flat stop sequence.
-// The response is an itinerary with legs; each leg has from/to/intermediateStops.
-function parseTripStops(data) {
-    var stops = []
-
-    var legs = []
-    if (data && Array.isArray(data.legs)) {
-        legs = data.legs
-    } else if (data && Array.isArray(data.itineraries) && data.itineraries.length > 0) {
-        legs = data.itineraries[0].legs || []
-    }
-
-    for (var i = 0; i < legs.length; i++) {
-        var leg = legs[i]
-        var legMode = String(leg.mode || "").toUpperCase()
-        if (legMode === "WALK" || legMode === "BIKE" || legMode === "CAR")
-            continue
-
-        var raw = []
-        if (leg.from)
-            raw.push(leg.from)
-        if (Array.isArray(leg.intermediateStops))
-            raw = raw.concat(leg.intermediateStops)
-        if (leg.to)
-            raw.push(leg.to)
-
-        var legDepMs = parseTime(leg.departure || leg.startTime)
-        var legArrMs = parseTime(leg.arrival || leg.endTime)
-
-        for (var j = 0; j < raw.length; j++) {
-            var coords = placeCoords(raw[j])
-            if (coords === null)
-                continue
-            // Skip duplicate consecutive stops (leg boundaries overlap).
-            if (stops.length > 0) {
-                var last = stops[stops.length - 1]
-                if (Math.abs(last.latitude - coords.latitude) < 1e-6
-                    && Math.abs(last.longitude - coords.longitude) < 1e-6)
-                    continue
-            }
-            var arrMs = parseTime(raw[j].arrival || raw[j].arrivalTime)
-            var depMs = parseTime(raw[j].departure || raw[j].departureTime)
-            if (j === 0 && isNaN(depMs))
-                depMs = legDepMs
-            if (j === raw.length - 1 && isNaN(arrMs))
-                arrMs = legArrMs
-            stops.push({
-                name: raw[j].name || "",
-                latitude: coords.latitude,
-                longitude: coords.longitude,
-                arrivalMs: arrMs,
-                departureMs: depMs
-            })
-        }
-    }
-
-    return stops
+// True when (lat, lon) lies inside bounds grown by `margin` (fraction of the
+// span), so markers near the edge do not pop in and out while panning.
+function insideBounds(lat, lon, bounds, margin) {
+    var dLat = (bounds.maxLat - bounds.minLat) * margin
+    var dLon = (bounds.maxLon - bounds.minLon) * margin
+    return lat >= bounds.minLat - dLat && lat <= bounds.maxLat + dLat
+        && lon >= bounds.minLon - dLon && lon <= bounds.maxLon + dLon
 }

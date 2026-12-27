@@ -63,7 +63,6 @@ PlasmoidItem {
     // Live vehicle positions via Transitous (no API key needed, all transport modes).
     property var liveVehicles: []
     property var liveRouteData: ({})
-    property var tripStopsCache: ({})
     property bool liveLoading: false
     property string liveError: ""
     property string liveDebug: ""
@@ -84,33 +83,15 @@ PlasmoidItem {
     }
 
     function selectVehicle(vehicle) {
-        // Start with lightweight data + whatever routeData we already have.
-        var route = liveRouteData[vehicle.id] || null
+        // The response already contains every hop of the trip, so the full
+        // track line and stop sequence can be stitched locally — no request.
+        var route = Transitous.tripRoute(vehicle.tripId)
+        if (route === null)
+            route = liveRouteData[vehicle.id] || null
         selectedVehicle = Object.assign({}, vehicle, route !== null ? route : {})
-        // Fetch full stop sequence on demand and cache it.
-        if (vehicle.tripId && !tripStopsCache[vehicle.tripId]) {
-            let capturedId = vehicle.id
-            let capturedTripId = vehicle.tripId
-            Transitous.fetchTripDetails(vehicle.tripId, function(error, stops) {
-                if (error || stops === null || stops.length === 0)
-                    return
-                // Cache for future use.
-                var newCache = Object.assign({}, tripStopsCache)
-                newCache[capturedTripId] = stops
-                tripStopsCache = newCache
-                // Apply to selected vehicle if still selected.
-                if (selectedVehicle !== null && selectedVehicle.id === capturedId) {
-                    selectedVehicle = Object.assign({}, selectedVehicle, { stops: stops })
-                    updateSelectedSegment()
-                }
-            })
-        } else if (vehicle.tripId && tripStopsCache[vehicle.tripId]) {
-            // Use cached stops immediately.
-            selectedVehicle = Object.assign({}, selectedVehicle, {
-                stops: tripStopsCache[vehicle.tripId]
-            })
-            updateSelectedSegment()
-        }
+        if (route !== null && route.destination)
+            selectedVehicle.destination = route.destination
+        updateSelectedSegment()
     }
 
     function deselectVehicle() {
@@ -141,33 +122,6 @@ PlasmoidItem {
                 })
                 return
             }
-        }
-    }
-
-    // Prefetch trip details for visible vehicles in the background.
-    // Limits concurrent fetches to avoid hammering the API.
-    // Only fetches 2 per poll — the cache builds up over time.
-    function prefetchTripStops(vehicles) {
-        var toFetch = []
-        for (let i = 0; i < vehicles.length && toFetch.length < 2; i++) {
-            let tid = vehicles[i].tripId
-            if (tid && !tripStopsCache[tid])
-                toFetch.push(tid)
-        }
-        for (let i = 0; i < toFetch.length; i++) {
-            let tid = toFetch[i]
-            // Mark as pending to avoid duplicate fetches.
-            let newCache = Object.assign({}, tripStopsCache)
-            newCache[tid] = []
-            tripStopsCache = newCache
-            Transitous.fetchTripDetails(tid, function(error, stops) {
-                let cache = Object.assign({}, tripStopsCache)
-                if (error || stops === null || stops.length === 0)
-                    delete cache[tid]
-                else
-                    cache[tid] = stops
-                tripStopsCache = cache
-            })
         }
     }
 
@@ -202,7 +156,6 @@ PlasmoidItem {
         departuresShown = displayDepartureCap
         liveVehicles = []
         liveRouteData = ({})
-        tripStopsCache = ({})
         liveError = ""
         selectedVehicle = null
         loadDepartures()
@@ -361,8 +314,6 @@ PlasmoidItem {
             liveVehicles = vehicles
             liveRouteData = routeData
             liveDebug = Transitous.lastDebugInfo
-            // Prefetch stop sequences for visible vehicles in the background.
-            prefetchTripStops(vehicles)
             // Keep the selected vehicle's data fresh, or deselect if it left the view.
             if (selectedVehicle !== null) {
                 let stillThere = null

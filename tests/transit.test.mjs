@@ -337,18 +337,36 @@ test("transitous decodePolyline round-trips precision-6 encoded polylines", () =
     assert.deepEqual(Transitous.decodePolyline(null, 6), []);
 });
 
+const from48 = { name: "A", lat: 48.0, lon: 11.0 };
+
 test("transitous entryPolyline reads the polyline string field", () => {
     const encoded = encodePolyline([[48.0, 11.0], [48.01, 11.01]], 6);
-    const points = Transitous.entryPolyline({ polyline: encoded });
+    const points = Transitous.entryPolyline({ polyline: encoded, from: from48 });
     assert.equal(points.length, 2);
     assert.ok(Math.abs(points[0][0] - 48.0) < 1e-6);
     assert.ok(Math.abs(points[1][0] - 48.01) < 1e-6);
     // Also handles legGeometry.points for /trip responses.
-    const points2 = Transitous.entryPolyline({ legGeometry: { points: encoded } });
+    const points2 = Transitous.entryPolyline({ legGeometry: { points: encoded }, from: from48 });
     assert.equal(points2.length, 2);
     // Returns null when no polyline field is present.
     assert.equal(Transitous.entryPolyline({}), null);
     assert.equal(Transitous.entryPolyline({ polyline: "" }), null);
+});
+
+test("transitous polyline precision is detected from the entry's from place", () => {
+    // Transitous encodes with 5 decimals; decoding with 6 puts every point an
+    // order of magnitude off the map. Both must decode onto the same track.
+    const shape = [[48.0, 11.0], [48.005, 11.005], [48.01, 11.01]];
+    for (const precision of [5, 6]) {
+        const points = Transitous.entryPolyline({
+            polyline: encodePolyline(shape, precision), from: from48
+        });
+        assert.equal(points.length, 3, `precision ${precision}`);
+        for (let i = 0; i < shape.length; i++) {
+            assert.ok(Math.abs(points[i][0] - shape[i][0]) < 1e-4, `lat at ${precision}/${i}`);
+            assert.ok(Math.abs(points[i][1] - shape[i][1]) < 1e-4, `lon at ${precision}/${i}`);
+        }
+    }
 });
 
 test("transitous cumulativeDistances computes along-path distances", () => {
@@ -378,73 +396,6 @@ test("transitous nearestDistanceOnPath projects points onto the path", () => {
     const d = Transitous.nearestDistanceOnPath(points, cum, 48.0, 11.003);
     assert.ok(!isNaN(d));
     assert.ok(d > 0 && d < cum[cum.length - 1]);
-});
-
-test("transitous entryVehiclePosition interpolates along polyline by time", () => {
-    const nowMs = Date.parse("2025-01-15T10:00:00Z"); // halfway through
-    const entry = makeEntry();
-    const result = Transitous.entryVehiclePosition(entry, nowMs, null);
-    assert.notEqual(result, null);
-    const v = result.vehicle;
-    assert.equal(v.id, "trip1");
-    assert.equal(v.tripId, "trip1");
-    assert.equal(v.line, "S3");
-    assert.equal(v.type, "SBAHN");
-    assert.equal(v.destination, "B");
-    // Position should be on the polyline (which goes through 48.005, 11.005).
-    assert.ok(v.latitude >= 48.0 && v.latitude <= 48.01);
-    assert.ok(v.longitude >= 11.0 && v.longitude <= 11.01);
-    // Route data includes the polyline for track drawing.
-    assert.ok(result.routeData.polyline !== null);
-    assert.equal(result.routeData.polyline.length, 3);
-});
-
-test("transitous entryVehiclePosition returns null for inactive trips", () => {
-    const entry = makeEntry();
-    // Before departure.
-    assert.equal(Transitous.entryVehiclePosition(entry, Date.parse("2025-01-15T09:50:00Z"), null), null);
-    // After arrival.
-    assert.equal(Transitous.entryVehiclePosition(entry, Date.parse("2025-01-15T10:10:00Z"), null), null);
-});
-
-test("transitous entryVehiclePosition returns null for non-display modes", () => {
-    const nowMs = Date.parse("2025-01-15T10:00:00Z");
-    const entry = makeEntry({ mode: "AIRPLANE" });
-    assert.equal(Transitous.entryVehiclePosition(entry, nowMs, null), null);
-    const entry2 = makeEntry({ mode: "HIGHSPEED_RAIL" });
-    assert.equal(Transitous.entryVehiclePosition(entry2, nowMs, null), null);
-});
-
-test("transitous entryVehiclePosition computes delay from scheduled times", () => {
-    const nowMs = Date.parse("2025-01-15T10:00:00Z");
-    const entry = makeEntry({
-        departure: "2025-01-15T09:58:00Z",
-        scheduledDeparture: "2025-01-15T09:55:00Z"
-    });
-    const result = Transitous.entryVehiclePosition(entry, nowMs, null);
-    assert.notEqual(result, null);
-    assert.equal(result.vehicle.delayMinutes, 3);
-});
-
-test("transitous entryVehiclePosition uses cached stops for segment-accurate positioning", () => {
-    const nowMs = Date.parse("2025-01-15T10:00:00Z");
-    const entry = makeEntry();
-    // Cached stops with intermediate stop at 48.005, 11.005.
-    const cachedStops = [
-        { name: "A", latitude: 48.0, longitude: 11.0, arrivalMs: NaN, departureMs: Date.parse("2025-01-15T09:55:00Z") },
-        { name: "Mid", latitude: 48.005, longitude: 11.005, arrivalMs: Date.parse("2025-01-15T10:00:00Z"), departureMs: Date.parse("2025-01-15T10:01:00Z") },
-        { name: "B", latitude: 48.01, longitude: 11.01, arrivalMs: Date.parse("2025-01-15T10:05:00Z"), departureMs: NaN }
-    ];
-    // At 10:00:00 the vehicle just arrived at Mid — it should be AT the mid stop.
-    const result = Transitous.entryVehiclePosition(entry, nowMs, cachedStops);
-    assert.notEqual(result, null);
-    // The vehicle should be at or very near the mid stop (48.005, 11.005).
-    assert.ok(Math.abs(result.vehicle.latitude - 48.005) < 0.001);
-    assert.ok(Math.abs(result.vehicle.longitude - 11.005) < 0.001);
-    // Segment index should point to the A→Mid segment (just arrived).
-    assert.equal(result.routeData.segmentIndex, 0);
-    // Stops should be the full cached sequence, not just from/to.
-    assert.equal(result.routeData.stops.length, 3);
 });
 
 test("transitous parseResponse handles the flat array format", () => {
@@ -499,50 +450,88 @@ test("transitous parseResponse skips inactive trips", () => {
     assert.equal(result.vehicles[0].id, "trip2");
 });
 
-test("transitous parseTripStops flattens legs into a stop sequence", () => {
-    const data = {
-        legs: [
-            {
-                mode: "SUBURBAN",
-                from: { name: "A", lat: 48.0, lon: 11.0, departure: "2025-01-15T09:55:00Z" },
-                intermediateStops: [
-                    { name: "Mid", lat: 48.005, lon: 11.005, arrival: "2025-01-15T10:00:00Z", departure: "2025-01-15T10:01:00Z" }
-                ],
-                to: { name: "B", lat: 48.01, lon: 11.01, arrival: "2025-01-15T10:05:00Z" },
-                departure: "2025-01-15T09:55:00Z",
-                arrival: "2025-01-15T10:05:00Z"
-            }
-        ]
-    };
-    const stops = Transitous.parseTripStops(data);
-    assert.equal(stops.length, 3);
-    assert.equal(stops[0].name, "A");
-    assert.equal(stops[1].name, "Mid");
-    assert.equal(stops[2].name, "B");
-    assert.equal(stops[0].departureMs, Date.parse("2025-01-15T09:55:00Z"));
-    assert.equal(stops[2].arrivalMs, Date.parse("2025-01-15T10:05:00Z"));
+function hop(from, to, dep, arr, overrides = {}) {
+    return makeEntry(Object.assign({
+        from: { name: from[0], stopId: "s" + from[0], lat: from[1], lon: from[2] },
+        to: { name: to[0], stopId: "s" + to[0], lat: to[1], lon: to[2] },
+        departure: dep,
+        arrival: arr,
+        scheduledDeparture: dep,
+        scheduledArrival: arr,
+        // The live API encodes hop shapes with 5 decimal places.
+        polyline: encodePolyline([from.slice(1), to.slice(1)], 5)
+    }, overrides));
+}
+
+const threeHops = () => [
+    hop(["A", 48.0, 11.0], ["B", 48.005, 11.005], "2025-01-15T09:55:00Z", "2025-01-15T10:00:00Z"),
+    hop(["B", 48.005, 11.005], ["C", 48.01, 11.01], "2025-01-15T10:00:00Z", "2025-01-15T10:05:00Z"),
+    hop(["C", 48.01, 11.01], ["D", 48.015, 11.015], "2025-01-15T10:05:00Z", "2025-01-15T10:10:00Z")
+];
+
+test("transitous parseResponse keeps one vehicle per trip from per-hop entries", () => {
+    const nowMs = Date.parse("2025-01-15T10:02:00Z");
+    const result = Transitous.parseResponse(threeHops(), nowMs);
+    assert.equal(result.vehicles.length, 1);
+    const vehicle = result.vehicles[0];
+    assert.equal(vehicle.id, "trip1");
+    // The active hop is B -> C, so the vehicle sits between them, not at A or D.
+    assert.ok(vehicle.latitude >= 48.005 && vehicle.latitude <= 48.01);
+    assert.ok(vehicle.longitude >= 11.005 && vehicle.longitude <= 11.01);
+    assert.equal(vehicle.nextStop, "C");
 });
 
-test("transitous parseTripStops skips walk legs and deduplicates boundaries", () => {
-    const data = {
-        legs: [
-            { mode: "WALK", from: { name: "Start", lat: 48.0, lon: 11.0 }, to: { name: "A", lat: 48.001, lon: 11.001 } },
-            {
-                mode: "BUS",
-                from: { name: "A", lat: 48.001, lon: 11.001, departure: "2025-01-15T10:00:00Z" },
-                to: { name: "B", lat: 48.01, lon: 11.01, arrival: "2025-01-15T10:10:00Z" }
-            },
-            {
-                mode: "BUS",
-                from: { name: "B", lat: 48.01, lon: 11.01, departure: "2025-01-15T10:10:00Z" },
-                to: { name: "C", lat: 48.02, lon: 11.02, arrival: "2025-01-15T10:20:00Z" }
-            }
-        ]
-    };
-    const stops = Transitous.parseTripStops(data);
-    // Walk leg skipped, B appears once (deduplicated at leg boundary).
-    assert.equal(stops.length, 3);
-    assert.equal(stops[0].name, "A");
-    assert.equal(stops[1].name, "B");
-    assert.equal(stops[2].name, "C");
+test("transitous tripRoute stitches hops into the whole track line and stop list", () => {
+    const nowMs = Date.parse("2025-01-15T10:02:00Z");
+    Transitous.parseResponse(threeHops(), nowMs);
+    const route = Transitous.tripRoute("trip1");
+    assert.notEqual(route, null);
+    assert.deepEqual(route.stops.map(s => s.name), ["A", "B", "C", "D"]);
+    assert.equal(route.destination, "D");
+    // Times make the direction obvious: A departs 09:55, D arrives 10:10.
+    assert.equal(route.stops[0].departureMs, Date.parse("2025-01-15T09:55:00Z"));
+    assert.equal(route.stops[1].arrivalMs, Date.parse("2025-01-15T10:00:00Z"));
+    assert.equal(route.stops[1].departureMs, Date.parse("2025-01-15T10:00:00Z"));
+    assert.equal(route.stops[3].arrivalMs, Date.parse("2025-01-15T10:10:00Z"));
+    // The track line covers A to D.
+    assert.ok(route.polyline.length >= 4);
+    const first = route.polyline[0];
+    const last = route.polyline[route.polyline.length - 1];
+    assert.ok(Math.abs(first[0] - 48.0) < 1e-4 && Math.abs(first[1] - 11.0) < 1e-4);
+    assert.ok(Math.abs(last[0] - 48.015) < 1e-4 && Math.abs(last[1] - 11.015) < 1e-4);
+    // Unknown trips are reported as such rather than throwing.
+    assert.equal(Transitous.tripRoute("nope"), null);
+});
+
+test("transitous parseResponse drops vehicles outside the requested bounds", () => {
+    const nowMs = Date.parse("2025-01-15T10:00:00Z");
+    const inside = hop(["A", 48.0, 11.0], ["B", 48.01, 11.01],
+        "2025-01-15T09:55:00Z", "2025-01-15T10:05:00Z");
+    const far = hop(["X", 49.5, 12.5], ["Y", 49.51, 12.51],
+        "2025-01-15T09:55:00Z", "2025-01-15T10:05:00Z",
+        { trips: [{ tripId: "trip2", displayName: "RE1" }] });
+    const bounds = { minLat: 47.9, minLon: 10.9, maxLat: 48.2, maxLon: 11.2 };
+    const result = Transitous.parseResponse([inside, far], nowMs, bounds);
+    assert.equal(result.vehicles.length, 1);
+    assert.equal(result.vehicles[0].id, "trip1");
+    // Without bounds both are kept.
+    assert.equal(Transitous.parseResponse([inside, far], nowMs).vehicles.length, 2);
+});
+
+test("transitous parseResponse ignores long-distance coaches", () => {
+    const nowMs = Date.parse("2025-01-15T10:00:00Z");
+    const coach = hop(["X", 48.0, 11.0], ["Y", 48.01, 11.01],
+        "2025-01-15T09:00:00Z", "2025-01-15T12:00:00Z",
+        { mode: "COACH", trips: [{ tripId: "flix", displayName: "N05" }] });
+    assert.equal(Transitous.parseResponse([coach], nowMs).vehicles.length, 0);
+});
+
+test("transitous parseResponse reports a delay from the scheduled hop", () => {
+    const nowMs = Date.parse("2025-01-15T10:00:00Z");
+    const late = hop(["A", 48.0, 11.0], ["B", 48.01, 11.01],
+        "2025-01-15T09:58:00Z", "2025-01-15T10:05:00Z",
+        { scheduledDeparture: "2025-01-15T09:55:00Z" });
+    const result = Transitous.parseResponse([late], nowMs);
+    assert.equal(result.vehicles.length, 1);
+    assert.equal(result.vehicles[0].delayMinutes, 3);
 });
