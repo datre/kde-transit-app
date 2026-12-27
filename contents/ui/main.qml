@@ -146,9 +146,10 @@ PlasmoidItem {
 
     // Prefetch trip details for visible vehicles in the background.
     // Limits concurrent fetches to avoid hammering the API.
+    // Only fetches 2 per poll — the cache builds up over time.
     function prefetchTripStops(vehicles) {
         var toFetch = []
-        for (let i = 0; i < vehicles.length && toFetch.length < 5; i++) {
+        for (let i = 0; i < vehicles.length && toFetch.length < 2; i++) {
             let tid = vehicles[i].tripId
             if (tid && !tripStopsCache[tid])
                 toFetch.push(tid)
@@ -340,7 +341,11 @@ PlasmoidItem {
         if (!showMap || lastViewportBounds === null)
             return
         var requestId = ++liveRequestId
-        liveLoading = true
+        // Only show the loading indicator when we have no data yet.
+        // On subsequent polls, keep showing the existing vehicles while
+        // refreshing in the background — avoids flickering every 20 seconds.
+        if (liveVehicles.length === 0)
+            liveLoading = true
         liveError = ""
         liveDebug = ""
         Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles, routeData) {
@@ -413,7 +418,7 @@ PlasmoidItem {
 
     // Poll Transitous for updated vehicle positions.
     Timer {
-        interval: 20000
+        interval: 30000
         running: root.showMap
         repeat: true
         onTriggered: root.fetchLiveVehicles()

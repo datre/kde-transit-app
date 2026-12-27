@@ -38,6 +38,17 @@ var TIME_WINDOW_MS = 30 * 60000
 // Diagnostic info from the last parse, shown in the UI.
 var lastDebugInfo = ""
 
+// Cache of decoded polylines keyed by the encoded string. Route geometry
+// doesn't change between polls (or often for weeks), so decoding once and
+// reusing avoids redundant CPU work on every 20-second refresh.
+// Limited to 500 entries to bound memory; oldest entries are dropped.
+var polylineCache = {}
+var polylineCacheKeys = []
+var POLYLINE_CACHE_MAX = 500
+
+// Cache of cumulative distances keyed by the same encoded string.
+var cumDistCache = {}
+
 // Map MOTIS transit modes to our internal vehicle type keys.
 function mapMode(mode) {
     var m = String(mode || "").toUpperCase()
@@ -130,6 +141,7 @@ function decodePolyline(encoded, precision) {
 // Extract the route polyline from a map/trips entry.
 // The field is `polyline` (encoded string directly on the entry).
 // Also handles legGeometry.points and geometry.points for /trip responses.
+// Results are cached by the encoded string since route geometry is stable.
 function entryPolyline(entry) {
     var encoded = null
     if (typeof entry.polyline === "string")
@@ -140,10 +152,36 @@ function entryPolyline(entry) {
         encoded = entry.geometry.points
     if (!encoded)
         return null
+
+    // Check cache first.
+    if (polylineCache[encoded] !== undefined)
+        return polylineCache[encoded]
+
     var points = decodePolyline(encoded, 6)
     if (points.length < 2)
         points = decodePolyline(encoded, 5)
-    return points.length >= 2 ? points : null
+    if (points.length < 2)
+        return null
+
+    // Store in cache, evicting oldest if full.
+    if (polylineCacheKeys.length >= POLYLINE_CACHE_MAX) {
+        var oldest = polylineCacheKeys.shift()
+        delete polylineCache[oldest]
+        delete cumDistCache[oldest]
+    }
+    polylineCache[encoded] = points
+    polylineCacheKeys.push(encoded)
+    // Precompute and cache cumulative distances too.
+    cumDistCache[encoded] = cumulativeDistances(points)
+    return points
+}
+
+// Get cumulative distances for an entry's polyline, using the cache.
+function entryCumulativeDistances(entry, points) {
+    var encoded = typeof entry.polyline === "string" ? entry.polyline : null
+    if (encoded && cumDistCache[encoded] !== undefined)
+        return cumDistCache[encoded]
+    return cumulativeDistances(points)
 }
 
 // Compute cumulative distances along a polyline of [lat, lon] points.
@@ -266,7 +304,7 @@ function entryVehiclePosition(entry, nowMs, cachedStops) {
                 segFrac = Math.max(0, Math.min(1, segFrac))
                 if (path !== null) {
                     // Interpolate along the polyline between the two stops.
-                    var cum = cumulativeDistances(path)
+                    var cum = entryCumulativeDistances(entry, path)
                     var fromAlong = nearestDistanceOnPath(path, cum, stops[i].latitude, stops[i].longitude)
                     var toAlong = nearestDistanceOnPath(path, cum, stops[i + 1].latitude, stops[i + 1].longitude)
                     if (!isNaN(fromAlong) && !isNaN(toAlong) && toAlong >= fromAlong) {
@@ -294,7 +332,7 @@ function entryVehiclePosition(entry, nowMs, cachedStops) {
 
     // Default: interpolate along the full polyline by time fraction.
     if (path !== null) {
-        var cum2 = cumulativeDistances(path)
+        var cum2 = entryCumulativeDistances(entry, path)
         var pt2 = pointAtFraction(path, cum2, fraction)
         if (pt2 !== null) {
             lat = pt2[0]
