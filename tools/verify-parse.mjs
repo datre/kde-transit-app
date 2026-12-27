@@ -89,3 +89,18 @@ const small = { minLat: 48.128, minLon: 11.563, maxLat: 48.146, maxLon: 11.588 }
 const zoomed = Transitous.parseResponse(entries, now, small)
 console.log("\nzoom-14 viewport around Marienplatz ->", zoomed.vehicles.length, "vehicles")
 console.log(Transitous.debugInfo())
+
+// The same response, advanced locally: no request, positions must still move.
+for (const minutes of [2, 5, 10]) {
+  const advanced = Transitous.refreshPositions(now + minutes * 60000)
+  let moved = 0
+  for (const before of zoomed.vehicles) {
+    const after = advanced.vehicles.find(v => v.id === before.id)
+    if (!after) continue
+    const dLat = after.latitude - before.latitude
+    const dLon = (after.longitude - before.longitude) * Math.cos(before.latitude * Math.PI / 180)
+    if (Math.sqrt(dLat * dLat + dLon * dLon) * 111320 > 20) moved++
+  }
+  console.log(`+${minutes} min locally:`, advanced.vehicles.length,
+    "vehicles,", moved, "moved more than 20 m")
+}

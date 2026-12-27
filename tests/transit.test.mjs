@@ -548,3 +548,46 @@ test("transitous limitBounds keeps oversized queries within one request", () => 
     const small = { minLat: 48.13, minLon: 11.57, maxLat: 48.14, maxLon: 11.58 };
     assert.deepEqual(Transitous.limitBounds(small), small);
 });
+
+test("transitous refreshPositions moves vehicles without a new response", () => {
+    // One response, reused: the API must not be asked again to animate a bus.
+    Transitous.parseResponse(threeHops(), Date.parse("2025-01-15T10:01:00Z"));
+    const early = Transitous.refreshPositions(Date.parse("2025-01-15T10:01:00Z"));
+    const late = Transitous.refreshPositions(Date.parse("2025-01-15T10:04:00Z"));
+    assert.equal(early.vehicles.length, 1);
+    assert.equal(late.vehicles.length, 1);
+    // B (48.005) -> C (48.01): the later moment must be further along the hop.
+    assert.ok(late.vehicles[0].latitude > early.vehicles[0].latitude);
+    assert.ok(late.vehicles[0].longitude > early.vehicles[0].longitude);
+    assert.equal(late.vehicles[0].id, early.vehicles[0].id);
+    // Once every hop has ended, nothing is left to place.
+    assert.equal(Transitous.refreshPositions(Date.parse("2025-01-15T10:30:00Z")).vehicles.length, 0);
+});
+
+test("transitous refreshPositions matches a fresh parse of the same response", () => {
+    // The locally advanced positions must equal what the same response would
+    // produce if it had been fetched at that later moment.
+    const later = Date.parse("2025-01-15T10:03:00Z");
+    Transitous.parseResponse(threeHops(), Date.parse("2025-01-15T10:01:00Z"));
+    const advanced = Transitous.refreshPositions(later);
+    const fresh = Transitous.parseResponse(threeHops(), later);
+    assert.equal(advanced.vehicles.length, fresh.vehicles.length);
+    assert.equal(advanced.vehicles.length, 1);
+    for (let i = 0; i < fresh.vehicles.length; i++) {
+        assert.equal(advanced.vehicles[i].id, fresh.vehicles[i].id);
+        assert.ok(Math.abs(advanced.vehicles[i].latitude - fresh.vehicles[i].latitude) < 1e-9);
+        assert.ok(Math.abs(advanced.vehicles[i].longitude - fresh.vehicles[i].longitude) < 1e-9);
+    }
+});
+
+test("transitous retryAfterSeconds reads the rate-limit header", () => {
+    const withSeconds = { getResponseHeader: () => "120" };
+    assert.equal(Transitous.retryAfterSeconds(withSeconds), 120);
+    assert.equal(Transitous.retryAfterSeconds({ getResponseHeader: () => null }), 0);
+    assert.equal(Transitous.retryAfterSeconds({ getResponseHeader: () => "0" }), 0);
+    // A server that throws instead of answering must not break the request path.
+    assert.equal(Transitous.retryAfterSeconds({ getResponseHeader: () => { throw new Error("no"); } }), 0);
+    const date = new Date(Date.now() + 60000).toUTCString();
+    const fromDate = Transitous.retryAfterSeconds({ getResponseHeader: () => date });
+    assert.ok(fromDate > 0 && fromDate <= 60);
+});

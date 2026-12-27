@@ -10,7 +10,7 @@ A Plasma 6 widget with the same structure and look as [Skycast Weather](../kde-w
 - Line badges coloured by transport type, delay badges (on time / late / early / cancelled / planned), platform and disruption notes.
 - Regional buses outside Munich city (e.g. lines 217/220/221 at Unterhaching) via the MVV EFA endpoint, queried directly — no proxy needed.
 - Live map (toggle in settings, default on) with nearby stops, pan/zoom and a recenter button.
-- Live vehicle positions for **all transport modes** (S-Bahn, U-Bahn, tram, bus) via [Transitous](https://transitous.org) — free, no API key needed. Positions are estimated from realtime schedule data and refresh every 30 seconds. Click a vehicle to see its line, destination, stop sequence and track line.
+- Live vehicle positions for **all transport modes** (S-Bahn, U-Bahn, tram, bus) via [Transitous](https://transitous.org) — free, no API key needed. Positions are estimated from realtime schedule data. The API is polled about every two minutes and the vehicles are moved along their tracks every 10 seconds in between, which keeps the widget well inside the API's rate limit. Click a vehicle to see its line, destination, stop sequence and track line.
 
 ## Data sources
 
@@ -54,7 +54,7 @@ Or use the included update script to upgrade an existing installation and restar
 - The trash icon removes the selected stop.
 - Departures refresh every 30 seconds, and relative times update every 15 seconds.
 - The departure list shows 12 entries initially, picked round-robin per line so infrequent buses stay visible. Click **Show more** to expand by 12 more.
-- When the map is enabled (default on), drag to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop. Live vehicle positions refresh every 30 seconds.
+- When the map is enabled (default on), drag to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop. Live vehicles are fetched about every two minutes and interpolated locally every 10 seconds between fetches; a 429 from the API is honoured via its Retry-After header and slows the polling down.
 - To toggle the map, right-click the widget, choose **Configure…**, and open **General**.
 
 ## Adding other networks

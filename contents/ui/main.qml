@@ -71,15 +71,15 @@ PlasmoidItem {
     property int liveRequestId: 0
     property var liveRequest: null
     property double liveRequestStarted: 0
+    property double liveLastRequestAt: 0
     property int liveFailures: 0
-    // Kept separate from the departures timers so a failing API is polled less
-    // often instead of hammering it, while still recovering on its own.
-    readonly property int livePollSeconds: {
-        if (liveFailures === 0)
-            return 30
-        var base = liveVehicles.length > 0 ? 30 : 10
-        return Math.min(60, base + 10 * liveFailures)
-    }
+    // The API answers 429 when asked too often, so positions are polled rarely
+    // and moved along their tracks locally in between (advanceLiveVehicles).
+    property double liveRetryAfterMs: 0
+    // Never start two requests closer together than this, however much the
+    // view is panned: each one is several megabytes for the server.
+    readonly property int liveMinGapMs: 15000
+    readonly property int livePollSeconds: Math.min(300, 120 + 60 * liveFailures)
     property var selectedVehicle: null
     readonly property string liveStatus: {
         if (!showMap)
@@ -302,6 +302,7 @@ PlasmoidItem {
             maxLon: bottomRight.longitude
         }
         lastViewportZoom = zoom
+        bboxDebounce.interval = 500
         bboxDebounce.restart()
     }
 
@@ -311,12 +312,24 @@ PlasmoidItem {
     function fetchLiveVehicles(boundsChanged) {
         if (!showMap || lastViewportBounds === null)
             return
+        // The server told us to wait; honour it instead of earning a longer ban.
+        if (Date.now() < liveRetryAfterMs)
+            return
         // A poll never interrupts a request in flight — restarting a slow
         // request forever would earn a rate limit. Only a request older than
         // the watchdog is considered stuck and dropped.
         if (liveRequest !== null && !boundsChanged
                 && Date.now() - liveRequestStarted < 45000)
             return
+        // Coalesce panning and zooming into at most one request per interval.
+        var sinceLast = Date.now() - liveLastRequestAt
+        if (sinceLast < liveMinGapMs) {
+            if (boundsChanged) {
+                bboxDebounce.interval = Math.max(200, liveMinGapMs - sinceLast)
+                bboxDebounce.restart()
+            }
+            return
+        }
         // Bump the id before aborting: an aborted request reports status 0, and
         // its callback must be recognised as stale instead of shown as an error.
         var requestId = ++liveRequestId
@@ -336,6 +349,7 @@ PlasmoidItem {
         liveError = ""
         liveDebug = ""
         liveRequestStarted = Date.now()
+        liveLastRequestAt = liveRequestStarted
         liveRequest = Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles, routeData) {
             if (requestId !== liveRequestId)
                 return
@@ -345,9 +359,12 @@ PlasmoidItem {
                 liveFailures = liveFailures + 1
                 liveError = "Live data unavailable"
                 liveDebug = "Error: " + error.message
+                if (error.retryAfterSeconds > 0)
+                    liveRetryAfterMs = Date.now() + error.retryAfterSeconds * 1000
                 return
             }
             liveFailures = 0
+            liveRetryAfterMs = 0
             liveError = ""
             liveVehicles = vehicles
             liveRouteData = routeData
@@ -407,9 +424,42 @@ PlasmoidItem {
 
     // Poll Transitous for updated vehicle positions. Slows down while the API
     // is failing, and retries quickly while the map is still empty.
+    // Move the vehicles along their tracks between API polls. The hop times
+    // already say where a vehicle is, so this needs no request at all — which
+    // is what keeps the widget under the API's rate limit.
+    function advanceLiveVehicles() {
+        if (!showMap || liveVehicles.length === 0)
+            return
+        var advanced = Transitous.refreshPositions(Date.now())
+        if (advanced.vehicles.length === 0)
+            return
+        liveVehicles = advanced.vehicles
+        liveRouteData = advanced.routeData
+        if (selectedVehicle !== null) {
+            for (let i = 0; i < advanced.vehicles.length; i++) {
+                if (advanced.vehicles[i].id === selectedVehicle.id) {
+                    selectedVehicle = Object.assign({}, selectedVehicle, {
+                        latitude: advanced.vehicles[i].latitude,
+                        longitude: advanced.vehicles[i].longitude,
+                        delayMinutes: advanced.vehicles[i].delayMinutes
+                    })
+                    updateSelectedSegment()
+                    break
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: 10000
+        running: root.showMap && root.visible
+        repeat: true
+        onTriggered: root.advanceLiveVehicles()
+    }
+
     Timer {
         interval: root.livePollSeconds * 1000
-        running: root.showMap
+        running: root.showMap && root.visible
         repeat: true
         onTriggered: root.fetchLiveVehicles(false)
     }

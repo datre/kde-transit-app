@@ -324,6 +324,8 @@ var tripIndex = {}
 var tripRouteCache = {}
 var tripRouteCacheKeys = []
 var TRIP_ROUTE_CACHE_MAX = 60
+// Bounds of the last parsed response, so positions can be recomputed later.
+var lastBounds = null
 
 function hopKey(entry) {
     var tripId = ""
@@ -553,11 +555,14 @@ function fetchVehicles(bounds, zoom, onDone) {
     var xhr = new XMLHttpRequest()
     var finished = false
 
-    function fail(message) {
+    function fail(message, waitSeconds) {
         if (finished)
             return
         finished = true
-        onDone(new Error(message), [], {})
+        var error = new Error(message)
+        if (waitSeconds > 0)
+            error.retryAfterSeconds = waitSeconds
+        onDone(error, [], {})
     }
 
     xhr.onreadystatechange = function() {
@@ -577,7 +582,7 @@ function fetchVehicles(bounds, zoom, onDone) {
                 : "HTTP " + xhr.status + (xhr.statusText ? " " + xhr.statusText : "")
             if (detail.length > 0)
                 message += ": " + detail
-            fail(message)
+            fail(message, retryAfterSeconds(xhr))
             return
         }
         try {
@@ -600,6 +605,26 @@ function fetchVehicles(bounds, zoom, onDone) {
     xhr.send()
     // Returned so the caller can abort a superseded request.
     return xhr
+}
+
+// How long the server asked us to wait, in seconds (0 when it did not say).
+// Sent on 429 and 503 as either a number of seconds or an HTTP date.
+function retryAfterSeconds(xhr) {
+    var header = ""
+    try {
+        header = xhr.getResponseHeader("Retry-After")
+    } catch (ignored) {
+        return 0
+    }
+    if (!header)
+        return 0
+    var seconds = Number(header)
+    if (!isNaN(seconds))
+        return Math.max(0, seconds)
+    var when = Date.parse(header)
+    if (!isNaN(when))
+        return Math.max(0, Math.round((when - Date.now()) / 1000))
+    return 0
 }
 
 // Largest area asked for in one request. The widget's own viewport at zoom 12
@@ -664,6 +689,7 @@ function parseResponse(data, nowMs, bounds) {
 
     var index = buildTripIndex(flat)
     tripIndex = index
+    lastBounds = bounds || null
     // Route geometries cached for the previous response are still valid
     // (geometry is stable), but stop times are not, so drop the stitched
     // routes and rebuild them from the fresh hops.
@@ -719,6 +745,38 @@ function parseResponse(data, nowMs, bounds) {
         parts.push(skippedOutside + " off-screen")
     parts.push("prec " + lastPolylinePrecision)
     lastDebugInfo = parts.join(", ")
+
+    return { vehicles: vehicles, routeData: routeData }
+}
+
+// Recompute vehicle positions from the hops of the last response at time nowMs,
+// without asking the server. The hop times already describe where a vehicle is
+// between stops, so the map can move smoothly while the (rate-limited) API is
+// polled far less often. Returns the same shape as parseResponse.
+function refreshPositions(nowMs) {
+    var vehicles = []
+    var routeData = {}
+    var bounds = lastBounds
+
+    for (var key in tripIndex) {
+        var group = tripIndex[key]
+        var hops = group.hops
+        var active = null
+        for (var h = 0; h < hops.length; h++) {
+            if (nowMs >= hops[h].depMs && nowMs <= hops[h].arrMs) {
+                active = hops[h]
+                break
+            }
+        }
+        if (active === null)
+            continue
+        var result = vehicleForHop(group, active, nowMs)
+        var vehicle = result.vehicle
+        if (bounds && !insideBounds(vehicle.latitude, vehicle.longitude, bounds, 0.25))
+            continue
+        vehicles.push(vehicle)
+        routeData[vehicle.id] = result.routeData
+    }
 
     return { vehicles: vehicles, routeData: routeData }
 }
