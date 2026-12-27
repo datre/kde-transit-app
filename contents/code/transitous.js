@@ -343,13 +343,15 @@ function legVehiclePosition(leg, trip, nowMs) {
     var line = leg.routeShortName || leg.displayName || (trip && trip.routeShortName) || ""
     var destination = leg.headsign || (trip && trip.headsign)
         || (leg.to && leg.to.name) || ""
-    var vehicleId = (trip && trip.id ? trip.id : "") + ":" + (leg.from && leg.from.stopId ? leg.from.stopId : "")
+    var tripId = trip && trip.id ? trip.id : (leg.tripId || "")
+    var vehicleId = tripId + ":" + (leg.from && leg.from.stopId ? leg.from.stopId : "")
 
     // Lightweight vehicle object for the map Repeater. Heavy route data
     // (polyline, stops) is returned separately in routeData to keep the
     // Repeater model small and fast.
     var vehicle = {
         id: vehicleId,
+        tripId: tripId,
         line: String(line),
         type: mode,
         destination: String(destination),
@@ -423,7 +425,10 @@ function parseResponse(data, nowMs) {
     var totalLegs = 0
     var legsWithStops = 0
     var legsWithTimes = 0
+    var legsWithGeometry = 0
+    var legsWithIntermediate = 0
     var sampleKeys = ""
+    var topKeys = data && typeof data === "object" ? Object.keys(data).join(",") : typeof data
 
     function addLeg(leg, trip) {
         totalLegs++
@@ -432,6 +437,10 @@ function parseResponse(data, nowMs) {
             if (leg.from)
                 sampleKeys += " | from:" + Object.keys(leg.from).join(",")
         }
+        if (leg && (leg.legGeometry || leg.geometry))
+            legsWithGeometry++
+        if (leg && Array.isArray(leg.intermediateStops) && leg.intermediateStops.length > 0)
+            legsWithIntermediate++
         var stops = legStopSequence(leg)
         if (stops.length >= 2)
             legsWithStops++
@@ -468,12 +477,114 @@ function parseResponse(data, nowMs) {
         data.legs.forEach(function(leg) { addLeg(leg, null) })
     }
 
-    if (vehicles.length === 0 && totalLegs > 0) {
-        lastDebugInfo = totalLegs + " legs, " + legsWithStops + " w/stops, "
-            + legsWithTimes + " w/times | keys: " + sampleKeys.substring(0, 120)
+    if (totalLegs > 0) {
+        lastDebugInfo = totalLegs + " legs, geo:" + legsWithGeometry
+            + ", inter:" + legsWithIntermediate
+            + ", stops:" + legsWithStops
+            + " | top:" + topKeys.substring(0, 80)
+            + " | leg:" + sampleKeys.substring(0, 200)
     } else {
-        lastDebugInfo = ""
+        lastDebugInfo = "no legs | top:" + topKeys.substring(0, 120)
     }
 
     return { vehicles: vehicles, routeData: routeData }
+}
+
+// ---------------------------------------------------------------------------
+// On-demand trip details (full stop sequence + geometry)
+// ---------------------------------------------------------------------------
+
+var TRIP_URL = "https://api.transitous.org/api/v6/trip"
+
+// Fetch full details for a single trip: complete stop sequence with times
+// and the route geometry polyline. The /map/trips endpoint returns simplified
+// legs without intermediateStops or legGeometry; this endpoint has the full
+// picture. Called when the user selects a vehicle.
+//
+// onDone(error, details) where details is:
+//   { stops: [{name, latitude, longitude, arrivalMs, departureMs}],
+//     polyline: [[lat, lon], ...] or null,
+//     line: string, destination: string, mode: string }
+function fetchTripDetails(tripId, onDone) {
+    if (!tripId) {
+        onDone(new Error("No tripId"), null)
+        return
+    }
+    var url = TRIP_URL + "?tripId=" + encodeURIComponent(tripId)
+    var xhr = new XMLHttpRequest()
+    xhr.onreadystatechange = function() {
+        if (xhr.readyState !== 4)
+            return
+        if (xhr.status !== 200) {
+            onDone(new Error("HTTP " + xhr.status), null)
+            return
+        }
+        try {
+            var data = JSON.parse(xhr.responseText)
+            onDone(null, parseTripDetails(data))
+        } catch (error) {
+            onDone(error, null)
+        }
+    }
+    xhr.open("GET", url)
+    xhr.setRequestHeader("User-Agent", USER_AGENT)
+    xhr.send()
+}
+
+// Parse the /trip response into a unified details object.
+// The response is an itinerary with legs; we flatten all transit legs.
+function parseTripDetails(data) {
+    var stops = []
+    var polyline = null
+    var line = ""
+    var destination = ""
+    var mode = ""
+
+    var legs = []
+    if (data && Array.isArray(data.legs)) {
+        legs = data.legs
+    } else if (data && Array.isArray(data.itineraries) && data.itineraries.length > 0) {
+        legs = data.itineraries[0].legs || []
+    }
+
+    for (var i = 0; i < legs.length; i++) {
+        var leg = legs[i]
+        // Skip non-transit legs (walking, etc.).
+        var legMode = String(leg.mode || "").toUpperCase()
+        if (legMode === "WALK" || legMode === "BIKE" || legMode === "CAR")
+            continue
+
+        if (!line)
+            line = leg.routeShortName || leg.displayName || ""
+        if (!destination)
+            destination = leg.headsign || (leg.to && leg.to.name) || ""
+        if (!mode)
+            mode = mapMode(leg.mode)
+
+        // Collect stops from this leg.
+        var legStops = legStopSequence(leg)
+        for (var j = 0; j < legStops.length; j++) {
+            // Skip duplicate consecutive stops (leg boundaries overlap).
+            if (stops.length > 0) {
+                var last = stops[stops.length - 1]
+                if (Math.abs(last.latitude - legStops[j].latitude) < 1e-6
+                    && Math.abs(last.longitude - legStops[j].longitude) < 1e-6)
+                    continue
+            }
+            stops.push(legStops[j])
+        }
+
+        // Use the first available polyline.
+        if (polyline === null) {
+            polyline = legPolyline(leg)
+        }
+    }
+
+    return {
+        stops: stops,
+        polyline: polyline,
+        line: line,
+        destination: destination,
+        mode: mode
+    }
 }

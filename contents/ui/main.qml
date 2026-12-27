@@ -83,13 +83,63 @@ PlasmoidItem {
     }
 
     function selectVehicle(vehicle) {
-        // Attach the heavy route data only to the selected vehicle.
+        // Start with lightweight data + whatever routeData we already have.
         var route = liveRouteData[vehicle.id] || null
         selectedVehicle = Object.assign({}, vehicle, route !== null ? route : {})
+        // Fetch full trip details (complete stop sequence + geometry) on demand.
+        // The /map/trips endpoint returns simplified legs; /trip has the full picture.
+        if (vehicle.tripId) {
+            let capturedId = vehicle.id
+            Transitous.fetchTripDetails(vehicle.tripId, function(error, details) {
+                // Only apply if this vehicle is still the selected one.
+                if (selectedVehicle === null || selectedVehicle.id !== capturedId)
+                    return
+                if (error || details === null)
+                    return
+                selectedVehicle = Object.assign({}, selectedVehicle, {
+                    polyline: details.polyline,
+                    stops: details.stops,
+                    destination: details.destination || selectedVehicle.destination,
+                    line: details.line || selectedVehicle.line
+                })
+                // Recompute which segment the vehicle is currently on using
+                // the full stop sequence.
+                updateSelectedSegment()
+            })
+        }
     }
 
     function deselectVehicle() {
         selectedVehicle = null
+    }
+
+    // Recompute segmentIndex for the selected vehicle based on current time
+    // and its full stop sequence. Called after trip details are fetched and
+    // on each refresh while a vehicle is selected.
+    function updateSelectedSegment() {
+        if (selectedVehicle === null || !selectedVehicle.stops)
+            return
+        var stops = selectedVehicle.stops
+        var now = Date.now()
+        for (let i = 0; i < stops.length - 1; i++) {
+            let dep = stops[i].departureMs
+            let arr = stops[i + 1].arrivalMs
+            if (isNaN(dep))
+                dep = stops[i].arrivalMs
+            if (isNaN(arr))
+                arr = stops[i + 1].departureMs
+            if (isNaN(dep) || isNaN(arr))
+                continue
+            if (now >= dep && now <= arr) {
+                let fraction = (arr > dep) ? (now - dep) / (arr - dep) : 0
+                let updated = Object.assign({}, selectedVehicle, {
+                    segmentIndex: i,
+                    segmentFraction: Math.max(0, Math.min(1, fraction))
+                })
+                selectedVehicle = updated
+                return
+            }
+        }
     }
 
     function parseStops(text) {
@@ -276,8 +326,7 @@ PlasmoidItem {
             liveError = ""
             liveVehicles = vehicles
             liveRouteData = routeData
-            if (vehicles.length === 0)
-                liveDebug = Transitous.lastDebugInfo || "API returned no usable legs"
+            liveDebug = Transitous.lastDebugInfo
             // Keep the selected vehicle's data fresh, or deselect if it left the view.
             if (selectedVehicle !== null) {
                 let stillThere = null
@@ -287,10 +336,18 @@ PlasmoidItem {
                         break
                     }
                 }
-                if (stillThere !== null)
-                    selectVehicle(stillThere)
-                else
+                if (stillThere !== null) {
+                    // Update position from the lightweight data, keep the
+                    // full route details (polyline, stops) we already fetched.
+                    selectedVehicle = Object.assign({}, selectedVehicle, {
+                        latitude: stillThere.latitude,
+                        longitude: stillThere.longitude,
+                        delayMinutes: stillThere.delayMinutes
+                    })
+                    updateSelectedSegment()
+                } else {
                     selectedVehicle = null
+                }
             }
         })
     }
@@ -725,6 +782,14 @@ PlasmoidItem {
                                 elide: Text.ElideRight
                                 Layout.maximumWidth: 230
                             }
+                        }
+                        Text {
+                            visible: root.liveDebug.length > 0
+                            text: root.liveDebug
+                            color: "#88aacc"
+                            font.pixelSize: 9
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
                         }
                         TransitMap {
                             Layout.fillWidth: true
