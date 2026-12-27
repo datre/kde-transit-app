@@ -62,6 +62,7 @@ PlasmoidItem {
 
     // Live vehicle positions via Transitous (no API key needed, all transport modes).
     property var liveVehicles: []
+    property var liveRouteData: ({})
     property bool liveLoading: false
     property string liveError: ""
     property string liveDebug: ""
@@ -82,7 +83,9 @@ PlasmoidItem {
     }
 
     function selectVehicle(vehicle) {
-        selectedVehicle = vehicle
+        // Attach the heavy route data only to the selected vehicle.
+        var route = liveRouteData[vehicle.id] || null
+        selectedVehicle = Object.assign({}, vehicle, route !== null ? route : {})
     }
 
     function deselectVehicle() {
@@ -119,6 +122,7 @@ PlasmoidItem {
         nearbyStations = []
         departuresShown = displayDepartureCap
         liveVehicles = []
+        liveRouteData = ({})
         liveError = ""
         selectedVehicle = null
         loadDepartures()
@@ -260,7 +264,7 @@ PlasmoidItem {
         liveLoading = true
         liveError = ""
         liveDebug = ""
-        Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles) {
+        Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles, routeData) {
             if (requestId !== liveRequestId)
                 return
             liveLoading = false
@@ -271,6 +275,7 @@ PlasmoidItem {
             }
             liveError = ""
             liveVehicles = vehicles
+            liveRouteData = routeData
             if (vehicles.length === 0)
                 liveDebug = Transitous.lastDebugInfo || "API returned no usable legs"
             // Keep the selected vehicle's data fresh, or deselect if it left the view.
@@ -282,7 +287,10 @@ PlasmoidItem {
                         break
                     }
                 }
-                selectedVehicle = stillThere
+                if (stillThere !== null)
+                    selectVehicle(stillThere)
+                else
+                    selectedVehicle = null
             }
         })
     }

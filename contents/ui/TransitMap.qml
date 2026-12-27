@@ -33,6 +33,25 @@ Item {
     signal vehicleClicked(var vehicle)
     signal backgroundClicked()
 
+    // Hit-test: find the vehicle whose marker contains the given screen position.
+    // Returns the vehicle object or null. Used by the drag area to distinguish
+    // vehicle clicks from background clicks without per-marker MouseAreas
+    // (which would be covered by the full-map drag area).
+    function hitTestVehicle(x, y) {
+        for (let i = 0; i < vehicles.length; i++) {
+            let v = vehicles[i]
+            let vx = projectX(v.longitude)
+            let vy = projectY(v.latitude)
+            // Marker is centered on the projected position; approximate width
+            // from the line label length, height is 16 + touch margin.
+            let halfW = (String(v.line).length * 7 + 10) / 2 + 6
+            let halfH = 8 + 6
+            if (x >= vx - halfW && x <= vx + halfW && y >= vy - halfH && y <= vy + halfH)
+                return v
+        }
+        return null
+    }
+
     function projectX(lon) {
         return Geo.lonToWorldX(lon, zoomLevel) - originX
     }
@@ -307,7 +326,7 @@ Item {
                 }
             }
 
-            // Vehicle markers — clickable to select.
+            // Vehicle markers — clicked via hit-testing in the drag area below.
             Repeater {
                 model: map.vehicles
 
@@ -340,17 +359,6 @@ Item {
                             color: "white"
                             font.pixelSize: 10
                             font.weight: Font.Bold
-                        }
-                    }
-
-                    MouseArea {
-                        anchors.fill: parent
-                        // Expand the touch target a bit for easier tapping.
-                        anchors.margins: -6
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: function(mouse) {
-                            mouse.accepted = true
-                            map.vehicleClicked(vehicleMarker.modelData)
                         }
                     }
                 }
@@ -393,9 +401,14 @@ Item {
                 map.clampCenter()
             }
             onReleased: function(mouse) {
-                // A click without drag on empty space deselects the vehicle.
-                if (!dragged)
-                    map.backgroundClicked()
+                // A click without drag: hit-test for a vehicle, else deselect.
+                if (!dragged) {
+                    let hit = map.hitTestVehicle(mouse.x, mouse.y)
+                    if (hit !== null)
+                        map.vehicleClicked(hit)
+                    else
+                        map.backgroundClicked()
+                }
             }
             onDoubleClicked: function(mouse) {
                 map.zoomAt(1, mouse.x, mouse.y)

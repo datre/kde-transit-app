@@ -343,9 +343,13 @@ function legVehiclePosition(leg, trip, nowMs) {
     var line = leg.routeShortName || leg.displayName || (trip && trip.routeShortName) || ""
     var destination = leg.headsign || (trip && trip.headsign)
         || (leg.to && leg.to.name) || ""
+    var vehicleId = (trip && trip.id ? trip.id : "") + ":" + (leg.from && leg.from.stopId ? leg.from.stopId : "")
 
-    return {
-        id: (trip && trip.id ? trip.id : "") + ":" + (leg.from && leg.from.stopId ? leg.from.stopId : ""),
+    // Lightweight vehicle object for the map Repeater. Heavy route data
+    // (polyline, stops) is returned separately in routeData to keep the
+    // Repeater model small and fast.
+    var vehicle = {
+        id: vehicleId,
         line: String(line),
         type: mode,
         destination: String(destination),
@@ -353,13 +357,17 @@ function legVehiclePosition(leg, trip, nowMs) {
         longitude: lon,
         delayMinutes: delayMinutes,
         cancelled: false,
-        realtime: !!leg.realtime || !!(trip && trip.realtime),
-        // Full route data for the selection detail view.
+        realtime: !!leg.realtime || !!(trip && trip.realtime)
+    }
+
+    var routeData = {
         polyline: path,
         stops: stops,
         segmentIndex: segIndex,
         segmentFraction: fraction
     }
+
+    return { vehicle: vehicle, routeData: routeData }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,8 +377,9 @@ function legVehiclePosition(leg, trip, nowMs) {
 // Fetch vehicle positions within a bounding box.
 // bounds: {minLat, minLon, maxLat, maxLon} in WGS84 degrees.
 // zoom: map zoom level (used by the API to limit result density).
-// onDone: callback(error, vehicles) where vehicles is an array of
-//         {id, line, type, latitude, longitude, delayMinutes, cancelled, realtime}.
+// onDone: callback(error, vehicles, routeData) where vehicles is a lightweight
+//         array for the map Repeater and routeData maps vehicle id to
+//         {polyline, stops, segmentIndex, segmentFraction} for the detail view.
 function fetchVehicles(bounds, zoom, onDone) {
     var now = new Date()
     var startTime = new Date(now.getTime() - TIME_WINDOW_MS / 2).toISOString()
@@ -388,14 +397,15 @@ function fetchVehicles(bounds, zoom, onDone) {
         if (xhr.readyState !== 4)
             return
         if (xhr.status !== 200) {
-            onDone(new Error("HTTP " + xhr.status), [])
+            onDone(new Error("HTTP " + xhr.status), [], {})
             return
         }
         try {
             var data = JSON.parse(xhr.responseText)
-            onDone(null, parseResponse(data, Date.now()))
+            var result = parseResponse(data, Date.now())
+            onDone(null, result.vehicles, result.routeData)
         } catch (error) {
-            onDone(error, [])
+            onDone(error, [], {})
         }
     }
     xhr.open("GET", url)
@@ -403,10 +413,12 @@ function fetchVehicles(bounds, zoom, onDone) {
     xhr.send()
 }
 
-// Parse the API response into a flat list of vehicle positions.
+// Parse the API response into a lightweight vehicle list plus a routeData map.
 // Handles both nested {trips: [{legs: [...]}]} and flat leg arrays.
+// Returns {vehicles: [...], routeData: {vehicleId: {...}}}.
 function parseResponse(data, nowMs) {
     var vehicles = []
+    var routeData = {}
     var seen = {}
     var totalLegs = 0
     var legsWithStops = 0
@@ -427,15 +439,17 @@ function parseResponse(data, nowMs) {
             (!isNaN(stops[0].departureMs) || !isNaN(stops[0].arrivalMs))
         if (hasTimes)
             legsWithTimes++
-        var vehicle = legVehiclePosition(leg, trip, nowMs)
-        if (vehicle === null)
+        var result = legVehiclePosition(leg, trip, nowMs)
+        if (result === null)
             return
+        var vehicle = result.vehicle
         // Deduplicate by line + rounded position to avoid showing the same vehicle twice.
         var key = vehicle.line + "|" + vehicle.latitude.toFixed(4) + "|" + vehicle.longitude.toFixed(4)
         if (seen[key])
             return
         seen[key] = true
         vehicles.push(vehicle)
+        routeData[vehicle.id] = result.routeData
     }
 
     if (Array.isArray(data)) {
@@ -461,5 +475,5 @@ function parseResponse(data, nowMs) {
         lastDebugInfo = ""
     }
 
-    return vehicles
+    return { vehicles: vehicles, routeData: routeData }
 }
