@@ -69,17 +69,32 @@ PlasmoidItem {
     property var lastViewportBounds: null
     property int lastViewportZoom: 14
     property int liveRequestId: 0
+    property var liveRequest: null
+    property double liveRequestStarted: 0
+    property int liveFailures: 0
+    // Kept separate from the departures timers so a failing API is polled less
+    // often instead of hammering it, while still recovering on its own.
+    readonly property int livePollSeconds: {
+        if (liveFailures === 0)
+            return 30
+        var base = liveVehicles.length > 0 ? 30 : 10
+        return Math.min(60, base + 10 * liveFailures)
+    }
     property var selectedVehicle: null
     readonly property string liveStatus: {
         if (!showMap)
             return ""
         if (liveLoading)
             return "Loading live vehicles..."
-        if (liveError.length > 0)
-            return "Live data unavailable"
-        if (liveVehicles.length === 0)
+        if (liveVehicles.length === 0) {
+            if (liveError.length > 0)
+                return "Live data unavailable"
             return liveDebug.length > 0 ? liveDebug : "No vehicles in view"
-        return liveVehicles.length === 1 ? "1 vehicle live" : liveVehicles.length + " vehicles live"
+        }
+        // Keep reporting the vehicles on screen while a refresh fails.
+        var count = liveVehicles.length === 1 ? "1 vehicle live"
+                                             : liveVehicles.length + " vehicles live"
+        return liveError.length > 0 ? count + " · retrying" : count
     }
 
     function selectVehicle(vehicle) {
@@ -161,7 +176,7 @@ PlasmoidItem {
         loadDepartures()
         loadNearbyStations()
         if (showMap && lastViewportBounds !== null)
-            fetchLiveVehicles()
+            fetchLiveVehicles(true)
     }
 
     function addStop(place) {
@@ -290,26 +305,49 @@ PlasmoidItem {
         bboxDebounce.restart()
     }
 
-    function fetchLiveVehicles() {
+    // `boundsChanged` is true when the view moved: the old response is about a
+    // different area, so it is aborted. A periodic poll instead waits for the
+    // request in flight — a slow API must not be restarted forever.
+    function fetchLiveVehicles(boundsChanged) {
         if (!showMap || lastViewportBounds === null)
             return
+        // A poll never interrupts a request in flight — restarting a slow
+        // request forever would earn a rate limit. Only a request older than
+        // the watchdog is considered stuck and dropped.
+        if (liveRequest !== null && !boundsChanged
+                && Date.now() - liveRequestStarted < 45000)
+            return
+        // Bump the id before aborting: an aborted request reports status 0, and
+        // its callback must be recognised as stale instead of shown as an error.
         var requestId = ++liveRequestId
+        if (liveRequest !== null) {
+            try {
+                liveRequest.abort()
+            } catch (ignored) {
+                // Already finished.
+            }
+            liveRequest = null
+        }
         // Only show the loading indicator when we have no data yet.
         // On subsequent polls, keep showing the existing vehicles while
-        // refreshing in the background — avoids flickering every 20 seconds.
+        // refreshing in the background — avoids flickering every 30 seconds.
         if (liveVehicles.length === 0)
             liveLoading = true
         liveError = ""
         liveDebug = ""
-        Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles, routeData) {
+        liveRequestStarted = Date.now()
+        liveRequest = Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles, routeData) {
             if (requestId !== liveRequestId)
                 return
+            liveRequest = null
             liveLoading = false
             if (error) {
+                liveFailures = liveFailures + 1
                 liveError = "Live data unavailable"
                 liveDebug = "Error: " + error.message
                 return
             }
+            liveFailures = 0
             liveError = ""
             liveVehicles = vehicles
             liveRouteData = routeData
@@ -364,15 +402,16 @@ PlasmoidItem {
         id: bboxDebounce
         interval: 500
         repeat: false
-        onTriggered: root.fetchLiveVehicles()
+        onTriggered: root.fetchLiveVehicles(true)
     }
 
-    // Poll Transitous for updated vehicle positions.
+    // Poll Transitous for updated vehicle positions. Slows down while the API
+    // is failing, and retries quickly while the map is still empty.
     Timer {
-        interval: 30000
+        interval: root.livePollSeconds * 1000
         running: root.showMap
         repeat: true
-        onTriggered: root.fetchLiveVehicles()
+        onTriggered: root.fetchLiveVehicles(false)
     }
 
     Component.onCompleted: {

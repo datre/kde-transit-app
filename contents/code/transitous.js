@@ -48,6 +48,8 @@ var TIME_WINDOW_MS = 30 * 60000
 // only reports long-distance services.
 var MIN_API_ZOOM = 12
 var MAX_API_ZOOM = 16
+// Largest latitude/longitude span requested at once (degrees).
+var MAX_QUERY_SPAN_DEG = 0.12
 // Diagnostic info from the last parse, shown in the UI.
 var lastDebugInfo = ""
 
@@ -531,6 +533,8 @@ function tripRoute(tripId) {
 // onDone(error, vehicles, routeData)
 function fetchVehicles(bounds, zoom, onDone) {
     var now = new Date()
+    // Never ask for more area than one request can handle.
+    var query = limitBounds(bounds)
     var startTime = new Date(now.getTime() - TIME_WINDOW_MS / 2).toISOString()
     var endTime = new Date(now.getTime() + TIME_WINDOW_MS / 2).toISOString()
 
@@ -540,31 +544,83 @@ function fetchVehicles(bounds, zoom, onDone) {
     var apiZoom = Math.max(MIN_API_ZOOM, Math.min(MAX_API_ZOOM, Math.round(zoom)))
 
     var url = BASE_URL
-        + "?min=" + bounds.minLat + "," + bounds.minLon
-        + "&max=" + bounds.maxLat + "," + bounds.maxLon
+        + "?min=" + query.minLat + "," + query.minLon
+        + "&max=" + query.maxLat + "," + query.maxLon
         + "&zoom=" + apiZoom
         + "&startTime=" + encodeURIComponent(startTime)
         + "&endTime=" + encodeURIComponent(endTime)
 
     var xhr = new XMLHttpRequest()
+    var finished = false
+
+    function fail(message) {
+        if (finished)
+            return
+        finished = true
+        onDone(new Error(message), [], {})
+    }
+
     xhr.onreadystatechange = function() {
-        if (xhr.readyState !== 4)
+        if (xhr.readyState !== 4 || finished)
             return
         if (xhr.status !== 200) {
-            onDone(new Error("HTTP " + xhr.status), [], {})
+            // Keep the server's own words: "too many trips", "429", ...
+            // They are what tells a rate limit apart from a bad bounding box.
+            var detail = ""
+            try {
+                detail = String(xhr.responseText || "").replace(/\s+/g, " ").slice(0, 90)
+            } catch (ignored) {
+                detail = ""
+            }
+            var message = xhr.status === 0
+                ? "network error"
+                : "HTTP " + xhr.status + (xhr.statusText ? " " + xhr.statusText : "")
+            if (detail.length > 0)
+                message += ": " + detail
+            fail(message)
             return
         }
         try {
             var data = JSON.parse(xhr.responseText)
+            // MOTIS sometimes explains a refusal in a 200 body, e.g.
+            // {"error": "..."}. Showing that beats an unexplained empty map.
+            if (data && typeof data === "object" && !Array.isArray(data) && data.error) {
+                fail("API says: " + String(data.error))
+                return
+            }
             var result = parseResponse(data, Date.now(), bounds)
+            finished = true
             onDone(null, result.vehicles, result.routeData)
         } catch (error) {
-            onDone(error, [], {})
+            fail("bad response: " + String(error && error.message ? error.message : error))
         }
     }
     xhr.open("GET", url)
     xhr.setRequestHeader("User-Agent", USER_AGENT)
     xhr.send()
+    // Returned so the caller can abort a superseded request.
+    return xhr
+}
+
+// Largest area asked for in one request. The widget's own viewport at zoom 12
+// spans about 0.1 degrees; anything larger makes MOTIS return an error or a
+// payload too big to parse comfortably, so query a centred sub-box instead of
+// failing. Returns `bounds` unchanged when it already fits.
+function limitBounds(bounds) {
+    var latSpan = bounds.maxLat - bounds.minLat
+    var lonSpan = bounds.maxLon - bounds.minLon
+    if (latSpan <= MAX_QUERY_SPAN_DEG && lonSpan <= MAX_QUERY_SPAN_DEG)
+        return bounds
+    var centerLat = (bounds.minLat + bounds.maxLat) / 2
+    var centerLon = (bounds.minLon + bounds.maxLon) / 2
+    var halfLat = Math.min(latSpan, MAX_QUERY_SPAN_DEG) / 2
+    var halfLon = Math.min(lonSpan, MAX_QUERY_SPAN_DEG) / 2
+    return {
+        minLat: centerLat - halfLat,
+        maxLat: centerLat + halfLat,
+        minLon: centerLon - halfLon,
+        maxLon: centerLon + halfLon
+    }
 }
 
 // Parse the /map/trips response. The response is a flat array of trip entries.

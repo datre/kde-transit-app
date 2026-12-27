@@ -535,3 +535,16 @@ test("transitous parseResponse reports a delay from the scheduled hop", () => {
     assert.equal(result.vehicles.length, 1);
     assert.equal(result.vehicles[0].delayMinutes, 3);
 });
+
+test("transitous limitBounds keeps oversized queries within one request", () => {
+    const big = { minLat: 47.9, minLon: 11.2, maxLat: 48.4, maxLon: 11.9 };
+    const limited = Transitous.limitBounds(big);
+    assert.ok(limited.maxLat - limited.minLat <= 0.12 + 1e-9);
+    assert.ok(limited.maxLon - limited.minLon <= 0.12 + 1e-9);
+    // The sub-box stays centred on the view.
+    assert.ok(Math.abs((limited.minLat + limited.maxLat) / 2 - 48.15) < 1e-9);
+    assert.ok(Math.abs((limited.minLon + limited.maxLon) / 2 - 11.55) < 1e-9);
+    // A viewport that already fits is passed through unchanged.
+    const small = { minLat: 48.13, minLon: 11.57, maxLat: 48.14, maxLon: 11.58 };
+    assert.deepEqual(Transitous.limitBounds(small), small);
+});
