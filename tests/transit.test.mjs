@@ -503,6 +503,127 @@ test("transitous tripRoute stitches hops into the whole track line and stop list
     assert.equal(Transitous.tripRoute("nope"), null);
 });
 
+function fullTripPayload(precision = 6) {
+    const shape = [[48.0, 11.0], [48.005, 11.005], [48.01, 11.01], [48.015, 11.015]];
+    return {
+        duration: 900,
+        startTime: "2025-01-15T09:55:00Z",
+        endTime: "2025-01-15T10:10:00Z",
+        transfers: 0,
+        legs: [{
+            mode: "BUS",
+            tripId: "trip1",
+            routeShortName: "220",
+            displayName: "Bus 220",
+            headsign: "Unterhaching",
+            from: { name: "A", stopId: "sA", lat: 48.0, lon: 11.0,
+              departure: "2025-01-15T09:55:00Z" },
+            intermediateStops: [
+                { name: "B", stopId: "sB", lat: 48.005, lon: 11.005,
+                  arrival: "2025-01-15T10:00:00Z", departure: "2025-01-15T10:01:00Z" },
+                { name: "C", stopId: "sC", lat: 48.01, lon: 11.01,
+                  arrival: "2025-01-15T10:05:00Z", departure: "2025-01-15T10:06:00Z" }
+            ],
+            to: { name: "D", stopId: "sD", lat: 48.015, lon: 11.015,
+              arrival: "2025-01-15T10:10:00Z" },
+            startTime: "2025-01-15T09:55:00Z",
+            endTime: "2025-01-15T10:10:00Z",
+            legGeometry: {
+                points: encodePolyline(shape, precision),
+                precision: precision,
+                length: shape.length
+            }
+        }]
+    };
+}
+
+test("transitous parseFullTrip keeps every intermediate stop and declared geometry precision", () => {
+    for (const precision of [5, 6]) {
+        const route = Transitous.parseFullTrip(fullTripPayload(precision), "trip1");
+        assert.notEqual(route, null);
+        assert.deepEqual(route.stops.map(s => s.name), ["A", "B", "C", "D"]);
+        assert.deepEqual(route.stops.map(s => s.id), ["sA", "sB", "sC", "sD"]);
+        assert.equal(route.destination, "Unterhaching");
+        assert.equal(route.line, "220");
+        assert.equal(route.type, "BUS");
+        assert.equal(route.polyline.length, 4);
+        const tolerance = precision === 5 ? 1e-5 : 1e-6;
+        assert.ok(Math.abs(route.polyline[3][0] - 48.015) <= tolerance);
+        assert.ok(Math.abs(route.polyline[3][1] - 11.015) <= tolerance);
+        assert.equal(route.stops[1].arrivalMs, Date.parse("2025-01-15T10:00:00Z"));
+        assert.equal(route.stops[1].departureMs, Date.parse("2025-01-15T10:01:00Z"));
+    }
+});
+
+test("transitous parseFullTrip selects only the matching leg of an interlined response", () => {
+    const payload = fullTripPayload();
+    const other = Object.assign({}, payload.legs[0], {
+        tripId: "other",
+        routeShortName: "999",
+        from: { name: "X", stopId: "sX", lat: 49.0, lon: 12.0 },
+        intermediateStops: [],
+        to: { name: "Y", stopId: "sY", lat: 49.01, lon: 12.01 }
+    });
+    payload.legs.unshift(other);
+    const route = Transitous.parseFullTrip(payload, "trip1");
+    assert.equal(route.line, "220");
+    assert.deepEqual(route.stops.map(s => s.name), ["A", "B", "C", "D"]);
+    // Without an exact match, multiple possible transit legs are ambiguous.
+    assert.equal(Transitous.parseFullTrip(payload, "missing"), null);
+});
+
+test("transitous fetchFullTrip requests one detailed trip and parses its itinerary", () => {
+    const payload = fullTripPayload();
+    payload.legs[0].tripId = "trip 1";
+    const previousRequest = globalThis.XMLHttpRequest;
+    let requestedUrl = "";
+    globalThis.XMLHttpRequest = class {
+        open(method, url) {
+            this.url = url;
+            requestedUrl = url;
+        }
+        setRequestHeader() {}
+        getResponseHeader() { return null; }
+        send() {
+            this.readyState = 4;
+            this.status = 200;
+            this.responseText = JSON.stringify(payload);
+            this.onreadystatechange();
+        }
+    };
+    try {
+        let result = null;
+        let failure = null;
+        const xhr = Transitous.fetchFullTrip("trip 1", (error, route) => {
+            failure = error;
+            result = route;
+        });
+        assert.ok(xhr);
+        assert.equal(failure, null);
+        assert.deepEqual(result.stops.map(s => s.name), ["A", "B", "C", "D"]);
+        assert.ok(requestedUrl.includes("tripId=trip%201"));
+        assert.ok(requestedUrl.includes("detailedLegs=true"));
+        assert.ok(requestedUrl.includes("joinInterlinedLegs=false"));
+    } finally {
+        globalThis.XMLHttpRequest = previousRequest;
+    }
+});
+
+test("transitous tripRoute does not merge same-name stops with different IDs", () => {
+    const first = hop(["A", 48.0, 11.0], ["Central", 48.005, 11.005],
+        "2025-01-15T09:55:00Z", "2025-01-15T10:00:00Z", {
+            to: { name: "Central", stopId: "sCentral1", lat: 48.005, lon: 11.005 }
+        });
+    const second = hop(["Central", 48.005, 11.005], ["C", 48.01, 11.01],
+        "2025-01-15T10:00:00Z", "2025-01-15T10:05:00Z", {
+            from: { name: "Central", stopId: "sCentral2", lat: 48.005, lon: 11.005 }
+        });
+    Transitous.parseResponse([first, second], Date.parse("2025-01-15T10:02:00Z"));
+    const route = Transitous.tripRoute("trip1");
+    assert.deepEqual(route.stops.map(s => s.id), ["sA", "sCentral1", "sCentral2", "sC"]);
+    assert.deepEqual(route.stops.map(s => s.name), ["A", "Central", "Central", "C"]);
+});
+
 test("transitous parseResponse drops vehicles outside the requested bounds", () => {
     const nowMs = Date.parse("2025-01-15T10:00:00Z");
     const inside = hop(["A", 48.0, 11.0], ["B", 48.01, 11.01],

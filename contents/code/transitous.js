@@ -37,10 +37,11 @@
 // the projected positions of `from` and `to`, so the vehicle always stays ON
 // the track shape.
 //
-// Selecting a vehicle needs no extra request: tripRoute() stitches the trip's
-// hops from the same response into its full track line and stop sequence.
+// Selecting a vehicle first stitches the hops available in the viewport, then
+// fetches that one trip's complete stop sequence and geometry on demand.
 
 var BASE_URL = "https://api.transitous.org/api/v5/map/trips"
+var TRIP_URL = "https://api.transitous.org/api/v6/trip"
 var USER_AGENT = "TransitBoard-KDE/1.0 (https://github.com/datre/kde-transit-app)"
 // How far ahead/behind the current time to look for active trips (ms).
 var TIME_WINDOW_MS = 30 * 60000
@@ -312,11 +313,10 @@ function nearestDistanceOnPath(points, cum, lat, lon) {
 // Per-trip hop index
 // ---------------------------------------------------------------------------
 //
-// A /map/trips response lists every hop of every trip that touches the
-// requested area and time window, which is exactly the data needed to rebuild
-// a trip: its full track line (concatenated hop polylines) and its stop
-// sequence with times (hop boundaries). The index keeps those hops for the
-// current response so selecting a vehicle needs no extra request.
+// A /map/trips response lists the hops of trips that operate in the requested
+// area and time window. Depending on the viewport, this can be only part of a
+// trip. The index stitches those hops for immediate display and positioning;
+// fetchFullTrip() completes the selected trip's full stop sequence on demand.
 
 // tripId -> {mode, line, color, hops: [{...,encoded}]}, sorted by departure.
 var tripIndex = {}
@@ -378,9 +378,11 @@ function buildTripIndex(entries) {
             schedDepMs: parseTime(entry.scheduledDeparture),
             realtime: !!entry.realTime,
             fromName: (entry.from && entry.from.name) || "",
+            fromId: (entry.from && entry.from.stopId) || "",
             fromLat: from.latitude,
             fromLon: from.longitude,
             toName: (entry.to && entry.to.name) || "",
+            toId: (entry.to && entry.to.stopId) || "",
             toLat: to.latitude,
             toLon: to.longitude,
             encoded: encoded
@@ -450,9 +452,9 @@ function vehicleForHop(group, hop, nowMs) {
     var routeData = {
         polyline: path,
         stops: [
-            { name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
+            { id: hop.fromId, name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
               arrivalMs: NaN, departureMs: hop.depMs },
-            { name: hop.toName, latitude: hop.toLat, longitude: hop.toLon,
+            { id: hop.toId, name: hop.toName, latitude: hop.toLat, longitude: hop.toLon,
               arrivalMs: hop.arrMs, departureMs: NaN }
         ],
         segmentIndex: 0,
@@ -461,10 +463,19 @@ function vehicleForHop(group, hop, nowMs) {
     return { vehicle: vehicle, routeData: routeData }
 }
 
-// Full track line and stop sequence of one trip, stitched from the hops of the
-// current response. Returns {polyline, stops, destination} or null when the
-// trip is unknown. `stops` entries carry arrivalMs/departureMs as used by the
-// detail panel.
+// Stop identity must use stopId when available: two platforms can share a
+// name and coordinates while still being separate stops in the sequence.
+function sameStop(a, b) {
+    if (a.id && b.id)
+        return a.id === b.id
+    return a.name === b.name
+        && Math.abs(a.latitude - b.latitude) < 1e-7
+        && Math.abs(a.longitude - b.longitude) < 1e-7
+}
+
+// Track line and stop sequence of one trip, stitched from the hops in the
+// current viewport response. This can be only the part of the trip returned for
+// that viewport; selectVehicle() completes it on demand with fetchFullTrip().
 function tripRoute(tripId) {
     var group = tripIndex[tripId]
     if (group === undefined)
@@ -490,29 +501,28 @@ function tripRoute(tripId) {
             }
             points.push([point[0], point[1]])
         }
-        if (stops.length === 0) {
-            stops.push({
-                name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
-                arrivalMs: NaN, departureMs: hop.depMs
-            })
-        } else if (stops[stops.length - 1].name !== hop.fromName) {
-            // Hop starts at a stop we have not recorded yet (data gap).
-            stops.push({
-                name: hop.fromName, latitude: hop.fromLat, longitude: hop.fromLon,
-                arrivalMs: NaN, departureMs: hop.depMs
-            })
+
+        var fromStop = {
+            id: hop.fromId, name: hop.fromName,
+            latitude: hop.fromLat, longitude: hop.fromLon,
+            arrivalMs: NaN, departureMs: hop.depMs
+        }
+        var toStop = {
+            id: hop.toId, name: hop.toName,
+            latitude: hop.toLat, longitude: hop.toLon,
+            arrivalMs: hop.arrMs, departureMs: NaN
+        }
+        if (stops.length === 0 || !sameStop(stops[stops.length - 1], fromStop)) {
+            // The first stop, or the start of a gap in the viewport response.
+            stops.push(fromStop)
         } else {
             // Departure from this stop is when this hop leaves it.
             stops[stops.length - 1].departureMs = hop.depMs
         }
-        if (stops[stops.length - 1].name === hop.toName) {
-            // Same stop reported as both arrival and departure of the next hop.
+        if (sameStop(stops[stops.length - 1], toStop)) {
             stops[stops.length - 1].arrivalMs = hop.arrMs
         } else {
-            stops.push({
-                name: hop.toName, latitude: hop.toLat, longitude: hop.toLon,
-                arrivalMs: hop.arrMs, departureMs: NaN
-            })
+            stops.push(toStop)
         }
     }
 
@@ -531,6 +541,181 @@ function tripRoute(tripId) {
     tripRouteCache[tripId] = route
     tripRouteCacheKeys.push(tripId)
     return route
+}
+
+// ---------------------------------------------------------------------------
+// Complete trip details (on demand, only for the selected vehicle)
+// ---------------------------------------------------------------------------
+
+// Decode one itinerary leg's geometry. /trip returns an EncodedPolyline object
+// with its own precision; older responses may only provide the points string.
+function tripLegPolyline(leg) {
+    var geometry = leg && leg.legGeometry
+    if (!geometry)
+        return null
+    var encoded = typeof geometry === "string" ? geometry : geometry.points
+    if (!encoded)
+        return null
+    var precision = typeof geometry === "object" ? Number(geometry.precision) : NaN
+    var points = !isNaN(precision) && precision > 0
+        ? decodePolyline(encoded, precision)
+        : decodeWithBestPrecision(encoded, placeCoords(leg.from))
+    if (!points || points.length < 2)
+        return null
+
+    // A wrong precision is silent and catastrophic, so validate the start
+    // against the leg's origin and retry with detection when necessary.
+    var from = placeCoords(leg.from)
+    if (from !== null) {
+        var dLat = points[0][0] - from.latitude
+        var dLon = (points[0][1] - from.longitude) * Math.cos(from.latitude * Math.PI / 180)
+        if (Math.sqrt(dLat * dLat + dLon * dLon) > 0.02) {
+            var detected = decodeWithBestPrecision(encoded, from)
+            if (detected !== null)
+                points = detected
+        }
+    }
+    return points
+}
+
+// Build [from, ...intermediateStops, to] with the times supplied on each Place.
+function tripLegStops(leg) {
+    var raw = []
+    if (leg.from)
+        raw.push(leg.from)
+    if (Array.isArray(leg.intermediateStops))
+        raw = raw.concat(leg.intermediateStops)
+    if (leg.to)
+        raw.push(leg.to)
+
+    var legDepMs = parseTime(leg.startTime || leg.departure || leg.scheduledStartTime)
+    var legArrMs = parseTime(leg.endTime || leg.arrival || leg.scheduledEndTime)
+    var stops = []
+    for (var i = 0; i < raw.length; i++) {
+        var place = raw[i]
+        var coords = placeCoords(place)
+        if (coords === null)
+            continue
+        var arrMs = parseTime(place.arrival || place.scheduledArrival)
+        var depMs = parseTime(place.departure || place.scheduledDeparture)
+        if (i === 0 && isNaN(depMs))
+            depMs = legDepMs
+        if (i === raw.length - 1 && isNaN(arrMs))
+            arrMs = legArrMs
+        var stop = {
+            id: place.stopId || "", name: place.name || "",
+            latitude: coords.latitude, longitude: coords.longitude,
+            arrivalMs: arrMs, departureMs: depMs
+        }
+        if (stops.length > 0 && sameStop(stops[stops.length - 1], stop)) {
+            var previous = stops[stops.length - 1]
+            if (!isNaN(stop.arrivalMs))
+                previous.arrivalMs = stop.arrivalMs
+            if (!isNaN(stop.departureMs))
+                previous.departureMs = stop.departureMs
+        } else {
+            stops.push(stop)
+        }
+    }
+    return stops
+}
+
+// Parse the documented MOTIS Itinerary response. If interlining produces more
+// than one transit leg, only the leg matching the selected tripId is used;
+// flattening every leg would show stops belonging to a different service.
+function parseFullTrip(data, tripId) {
+    var legs = []
+    if (data && Array.isArray(data.legs))
+        legs = data.legs
+    else if (data && Array.isArray(data.itineraries) && data.itineraries.length > 0)
+        legs = data.itineraries[0].legs || []
+
+    var transitLegs = []
+    var matched = null
+    for (var i = 0; i < legs.length; i++) {
+        var leg = legs[i]
+        if (!leg || !isDisplayMode(leg.mode))
+            continue
+        transitLegs.push(leg)
+        if (tripId && String(leg.tripId || "") === String(tripId))
+            matched = leg
+    }
+    var selected = matched
+    if (selected === null && transitLegs.length === 1)
+        selected = transitLegs[0]
+    if (selected === null)
+        return null
+
+    var stops = tripLegStops(selected)
+    if (stops.length < 2)
+        return null
+    var destination = selected.headsign
+        || (selected.tripTo && selected.tripTo.name)
+        || (selected.to && selected.to.name)
+        || stops[stops.length - 1].name
+    return {
+        polyline: tripLegPolyline(selected),
+        stops: stops,
+        destination: destination || "",
+        line: String(selected.routeShortName || selected.displayName || ""),
+        type: mapMode(selected.mode)
+    }
+}
+
+// Fetch one complete trip only when the user selects it. There is deliberately
+// no background prefetch: routine map polling and its rate-limit budget are
+// independent of this request. onDone(error, route), and the xhr is returned.
+function fetchFullTrip(tripId, onDone) {
+    if (!tripId) {
+        onDone(new Error("No tripId"), null)
+        return null
+    }
+    var url = TRIP_URL + "?tripId=" + encodeURIComponent(tripId)
+        + "&detailedLegs=true&joinInterlinedLegs=false"
+    var xhr = new XMLHttpRequest()
+    var finished = false
+
+    function fail(message) {
+        if (finished)
+            return
+        finished = true
+        var error = new Error(message)
+        error.retryAfterSeconds = retryAfterSeconds(xhr)
+        onDone(error, null)
+    }
+
+    xhr.onreadystatechange = function() {
+        if (xhr.readyState !== 4 || finished)
+            return
+        if (xhr.status !== 200) {
+            var detail = ""
+            try {
+                detail = String(xhr.responseText || "").replace(/\s+/g, " ").slice(0, 90)
+            } catch (ignored) {
+                detail = ""
+            }
+            var message = "HTTP " + xhr.status + (xhr.statusText ? " " + xhr.statusText : "")
+            if (detail.length > 0)
+                message += ": " + detail
+            fail(message)
+            return
+        }
+        try {
+            var route = parseFullTrip(JSON.parse(xhr.responseText), tripId)
+            if (route === null) {
+                fail("No matching transit leg in response")
+                return
+            }
+            finished = true
+            onDone(null, route)
+        } catch (error) {
+            fail("Bad response: " + String(error && error.message ? error.message : error))
+        }
+    }
+    xhr.open("GET", url)
+    xhr.setRequestHeader("User-Agent", USER_AGENT)
+    xhr.send()
+    return xhr
 }
 
 // ---------------------------------------------------------------------------

@@ -95,6 +95,13 @@ PlasmoidItem {
         ? vehiclePollSeconds
         : Math.min(5 * vehiclePollSeconds, vehiclePollSeconds + 60 * liveFailures)
     property var selectedVehicle: null
+    // Complete routes are fetched only for an explicitly selected vehicle and
+    // cached for this session. No background prefetching is done.
+    property var fullRouteCache: ({})
+    property var fullRouteCacheKeys: []
+    property var fullRoutePending: ({})
+    property string fullRouteError: ""
+    readonly property int fullRouteCacheMax: 30
     readonly property string liveStatus: {
         if (!showMap)
             return ""
@@ -111,20 +118,71 @@ PlasmoidItem {
         return liveError.length > 0 ? count + " · retrying" : count
     }
 
+    function applyFullRoute(tripId, route) {
+        if (selectedVehicle === null || selectedVehicle.tripId !== tripId || route === null)
+            return
+        var updates = { stops: route.stops }
+        if (route.polyline !== null && route.polyline !== undefined && route.polyline.length > 1)
+            updates.polyline = route.polyline
+        if (route.destination)
+            updates.destination = route.destination
+        if (route.line)
+            updates.line = route.line
+        if (route.type)
+            updates.type = route.type
+        selectedVehicle = Object.assign({}, selectedVehicle, updates)
+        fullRouteError = ""
+        updateSelectedSegment()
+    }
+
     function selectVehicle(vehicle) {
-        // The response already contains every hop of the trip, so the full
-        // track line and stop sequence can be stitched locally — no request.
+        // Show the viewport's hops immediately. /map/trips only returns hops
+        // operating in the requested area/time window, so this may be partial.
         var route = Transitous.tripRoute(vehicle.tripId)
         if (route === null)
             route = liveRouteData[vehicle.id] || null
         selectedVehicle = Object.assign({}, vehicle, route !== null ? route : {})
         if (route !== null && route.destination)
             selectedVehicle.destination = route.destination
+        fullRouteError = ""
         updateSelectedSegment()
+
+        var tripId = vehicle.tripId
+        if (!tripId)
+            return
+        if (fullRouteCache[tripId] !== undefined) {
+            applyFullRoute(tripId, fullRouteCache[tripId])
+            return
+        }
+        // Coalesce repeated clicks on the same trip, but allow a retry after a
+        // stuck request. Other trips never block one another.
+        var pendingAt = fullRoutePending[tripId] || 0
+        if (pendingAt > 0 && Date.now() - pendingAt < 45000)
+            return
+        fullRoutePending[tripId] = Date.now()
+        Transitous.fetchFullTrip(tripId, function(error, fullRoute) {
+            delete fullRoutePending[tripId]
+            if (error || fullRoute === null) {
+                if (selectedVehicle !== null && selectedVehicle.tripId === tripId)
+                    fullRouteError = "Full route unavailable; showing stops from the current map area."
+                return
+            }
+            var nextCache = Object.assign({}, fullRouteCache)
+            var nextKeys = fullRouteCacheKeys.slice()
+            if (nextCache[tripId] === undefined)
+                nextKeys.push(tripId)
+            nextCache[tripId] = fullRoute
+            while (nextKeys.length > fullRouteCacheMax)
+                delete nextCache[nextKeys.shift()]
+            fullRouteCacheKeys = nextKeys
+            fullRouteCache = nextCache
+            applyFullRoute(tripId, fullRoute)
+        })
     }
 
     function deselectVehicle() {
         selectedVehicle = null
+        fullRouteError = ""
     }
 
     // Recompute segmentIndex for the selected vehicle based on current time
@@ -187,6 +245,7 @@ PlasmoidItem {
         liveRouteData = ({})
         liveError = ""
         selectedVehicle = null
+        fullRouteError = ""
         loadDepartures()
         loadNearbyStations()
         if (showMap && lastViewportBounds !== null)
@@ -1016,6 +1075,15 @@ PlasmoidItem {
                                         font.pixelSize: 10
                                     }
                                 }
+                            }
+
+                            Text {
+                                visible: root.fullRouteError.length > 0
+                                Layout.fillWidth: true
+                                text: root.fullRouteError
+                                color: "#ffd27a"
+                                font.pixelSize: 10
+                                wrapMode: Text.Wrap
                             }
                         }
                     }

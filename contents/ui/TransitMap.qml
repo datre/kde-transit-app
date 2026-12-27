@@ -188,6 +188,7 @@ Item {
         Canvas {
             id: routeCanvas
             anchors.fill: parent
+            clip: true
             visible: map.selectedVehicle !== null && map.selectedVehicle.polyline !== null
                      && map.selectedVehicle.polyline !== undefined
             onPaint: {
@@ -225,6 +226,9 @@ Item {
             // Station markers (nearby stops).
             Repeater {
                 model: map.stations
+                // While a route is selected, its own complete stop sequence is
+                // shown instead of unrelated nearby-stop labels.
+                visible: map.selectedVehicle === null
 
                 delegate: Item {
                     id: stationMarker
@@ -283,12 +287,14 @@ Item {
                     readonly property bool isCurrent: vehicle !== null &&
                         (index === vehicle.segmentIndex || index === vehicle.segmentIndex + 1)
                     readonly property bool isEndpoint: index === 0 || index === routeStopRepeater.count - 1
+                    readonly property bool labelLeft: index % 2 === 1
                     readonly property real dot: isCurrent ? 10 : (isEndpoint ? 8 : 6)
 
                     x: map.projectX(modelData.longitude) - dot / 2
                     y: map.projectY(modelData.latitude) - dot / 2
                     width: dot
                     height: dot
+                    z: isCurrent || isEndpoint ? 2 : 1
                     visible: vehicle !== null
 
                     Rectangle {
@@ -304,10 +310,11 @@ Item {
                         opacity: routeStop.isPast ? 0.5 : 1.0
                     }
 
-                    // Show labels for endpoints and current segment stops.
+                    // Label every stop, not just the endpoints/current hop.
+                    // Alternating sides reduces collisions on dense bus routes.
                     Rectangle {
-                        visible: routeStop.isEndpoint || routeStop.isCurrent
-                        x: routeStop.dot + 3
+                        visible: routeStop.vehicle !== null
+                        x: routeStop.labelLeft ? -width - 3 : routeStop.dot + 3
                         y: routeStop.dot / 2 - height / 2
                         width: stopLabel.implicitWidth + 8
                         height: stopLabel.implicitHeight + 2
