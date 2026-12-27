@@ -45,3 +45,36 @@ function delayStatus(departure) {
         return { text: departure.delayMinutes + " min", tone: "early" }
     return { text: "On time", tone: "good" }
 }
+
+// A purely chronological top-N lets frequent lines (e.g. S-Bahn) crowd out infrequent
+// ones (e.g. regional buses), which then seem to be missing. Instead pick round-robin
+// per line+direction so every line stays visible, then show the selection in
+// chronological order. Input must be sorted by expectedMs; the result is sorted by
+// expectedMs as well.
+function selectDisplayDepartures(departures, cap) {
+    var groups = {}
+    var order = []
+    departures.forEach(function(departure) {
+        var key = departure.line + "|" + departure.destination
+        if (!groups[key]) {
+            groups[key] = []
+            order.push(key)
+        }
+        groups[key].push(departure)
+    })
+    var queues = order.map(function(key) { return groups[key] })
+    var selected = []
+    for (var round = 0; selected.length < cap; round++) {
+        var offers = []
+        for (var i = 0; i < queues.length; i++) {
+            if (round < queues[i].length)
+                offers.push(queues[i][round])
+        }
+        if (offers.length === 0)
+            break
+        offers.sort(function(a, b) { return a.expectedMs - b.expectedMs })
+        for (var j = 0; j < offers.length && selected.length < cap; j++)
+            selected.push(offers[j])
+    }
+    return selected.sort(function(a, b) { return a.expectedMs - b.expectedMs })
+}

@@ -121,7 +121,7 @@ function toDeparture(item) {
 // Upcoming departures, soonest first. The API can list the same departure twice for two stop
 // points, so exact duplicates are dropped.
 function departures(stop, onDone) {
-    request("departures", "globalId=" + encodeURIComponent(stop.id) + "&limit=20", function(error, items) {
+    request("departures", "globalId=" + encodeURIComponent(stop.id) + "&limit=50", function(error, items) {
         if (error || !Array.isArray(items)) {
             onDone(error || new Error("Unexpected response"), [])
             return

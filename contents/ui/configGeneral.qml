@@ -3,19 +3,25 @@ import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
 
 Kirigami.FormLayout {
-    property alias cfg_geopsApiKey: keyField.text
+    property alias cfg_mapEnabled: mapCheckbox.checked
 
-    QQC2.TextField {
-        id: keyField
-        Kirigami.FormData.label: "geOps API key:"
-        echoMode: TextInput.Password
-        placeholderText: "Optional"
+    QQC2.CheckBox {
+        id: mapCheckbox
+        Kirigami.FormData.label: "Show live map:"
+        text: "Map with nearby stops and live vehicle positions (all transport modes)"
     }
 
     QQC2.Label {
-        width: keyField.width
+        width: mapCheckbox.width
         wrapMode: Text.WordWrap
         opacity: 0.8
-        text: "Only needed for live S-Bahn train positions on the map. Request a free, non-commercial key from support@geops.io."
+        text: "Live vehicle positions are provided by Transitous (transitous.org) — free, no API key needed. Covers S-Bahn, U-Bahn, tram and bus. Positions are estimated from realtime schedule data."
+    }
+
+    QQC2.Label {
+        width: mapCheckbox.width
+        wrapMode: Text.WordWrap
+        opacity: 0.8
+        text: "Regional buses outside Munich city are included automatically via the MVV EFA endpoint."
     }
 }

@@ -2,11 +2,12 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as Controls
-import QtWebSockets
 import org.kde.plasma.plasmoid
 import org.kde.kirigami as Kirigami
 import "../code/mvg.js" as Mvg
-import "../code/geops.js" as Geops
+import "../code/mvv.js" as Mvv
+import "../code/transitous.js" as Transitous
+import "../code/geo.js" as Geo
 import "../code/transit.js" as Transit
 
 PlasmoidItem {
@@ -19,8 +20,11 @@ PlasmoidItem {
     property var stops: []
     property int selectedIndex: 0
     readonly property var currentStop: selectedIndex < stops.length ? stops[selectedIndex] : null
-    readonly property bool showMap: currentStop !== null && servesSBahn(currentStop)
-    readonly property string geopsKey: Plasmoid.configuration.geopsApiKey || ""
+    readonly property bool mapEnabled: Plasmoid.configuration.mapEnabled !== undefined ? Plasmoid.configuration.mapEnabled : true
+    readonly property bool showMap: mapEnabled && currentStop !== null
+    readonly property int displayDepartureCap: 12
+    property int departuresShown: displayDepartureCap
+    readonly property var displayedDepartures: Transit.selectDisplayDepartures(upcomingDepartures, departuresShown)
 
     property var departures: []
     property var nearbyStations: []
@@ -56,22 +60,24 @@ PlasmoidItem {
     property string searchMessage: ""
     property int searchRequestId: 0
 
-    readonly property bool liveEnabled: showMap && geopsKey.length > 0
-    property string bboxCommand: ""
-    property var liveVehicles: ({})
-    property int liveVersion: 0
-    property double vehicleNowMs: Date.now()
-    readonly property var liveVehiclesView: buildLiveVehicles(vehicleNowMs, liveVersion)
+    // Live vehicle positions via Transitous (no API key needed, all transport modes).
+    property var liveVehicles: []
+    property bool liveLoading: false
+    property string liveError: ""
+    property string liveDebug: ""
+    property var lastViewportBounds: null
+    property int lastViewportZoom: 14
+    property int liveRequestId: 0
     readonly property string liveStatus: {
         if (!showMap)
             return ""
-        if (geopsKey.length === 0)
-            return "Add a geOps key in settings for live trains"
-        if (liveSocket.status === WebSocket.Open)
-            return liveVehiclesView.length === 1 ? "1 S-Bahn live" : liveVehiclesView.length + " S-Bahn live"
-        if (liveSocket.status === WebSocket.Connecting)
-            return "Connecting to live feed..."
-        return "Live feed unavailable"
+        if (liveLoading)
+            return "Loading live vehicles..."
+        if (liveError.length > 0)
+            return "Live data unavailable"
+        if (liveVehicles.length === 0)
+            return liveDebug.length > 0 ? liveDebug : "No vehicles in view"
+        return liveVehicles.length === 1 ? "1 vehicle live" : liveVehicles.length + " vehicles live"
     }
 
     function parseStops(text) {
@@ -102,8 +108,13 @@ PlasmoidItem {
         departures = []
         departuresError = ""
         nearbyStations = []
+        departuresShown = displayDepartureCap
+        liveVehicles = []
+        liveError = ""
         loadDepartures()
         loadNearbyStations()
+        if (showMap && lastViewportBounds !== null)
+            fetchLiveVehicles()
     }
 
     function addStop(place) {
@@ -171,11 +182,17 @@ PlasmoidItem {
         }
         var requestId = ++departuresRequestId
         departuresLoading = true
-        networks[stop.network].departures(stop, function(error, list) {
-            if (requestId !== departuresRequestId)
+        var mvgDone = false
+        var mvvDone = false
+        var mvgList = []
+        var mvvList = []
+        var mvgError = null
+
+        function finishIfReady() {
+            if (!mvgDone || !mvvDone || requestId !== departuresRequestId)
                 return
             departuresLoading = false
-            if (error) {
+            if (mvgError !== null && mvgList.length === 0 && mvvList.length === 0) {
                 departures = []
                 departuresError = "Departures are unavailable right now. Check your connection and try again."
                 return
@@ -183,69 +200,70 @@ PlasmoidItem {
             departuresError = ""
             lastUpdatedMs = Date.now()
             nowMs = lastUpdatedMs
-            departures = list
+            departures = Mvv.mergeDepartures(mvgList, mvvList)
+        }
+
+        networks[stop.network].departures(stop, function(error, list) {
+            mvgDone = true
+            mvgError = error
+            mvgList = error ? [] : list
+            finishIfReady()
+        })
+        Mvv.departures(stop, function(error, list) {
+            mvvDone = true
+            mvvList = error ? [] : list
+            finishIfReady()
         })
     }
 
     function loadNearbyStations() {
         var stop = currentStop
-        if (!servesSBahn(stop))
+        if (stop === null)
             return
         var requestId = ++nearbyRequestId
         networks[stop.network].nearbyStations(stop, function(error, list) {
             if (requestId !== nearbyRequestId)
                 return
-            nearbyStations = error ? [] : list.filter(servesSBahn).slice(0, 6)
+            nearbyStations = error ? [] : list.slice(0, 6)
         })
     }
 
+    // Called by TransitMap when the viewport changes. Bounds are EPSG:3857 metres.
     function updateBbox(bounds, zoom) {
-        bboxCommand = Geops.bboxCommand(bounds, zoom)
+        // Convert Mercator metres to WGS84 lat/lon for the Transitous API.
+        var topLeft = Geo.mercatorToLatLon(bounds.left, bounds.top)
+        var bottomRight = Geo.mercatorToLatLon(bounds.right, bounds.bottom)
+        lastViewportBounds = {
+            minLat: bottomRight.latitude,
+            minLon: topLeft.longitude,
+            maxLat: topLeft.latitude,
+            maxLon: bottomRight.longitude
+        }
+        lastViewportZoom = zoom
         bboxDebounce.restart()
     }
 
-    function sendBbox() {
-        if (liveSocket.status === WebSocket.Open && bboxCommand.length > 0)
-            liveSocket.sendTextMessage(bboxCommand)
-    }
-
-    function reconnectLive() {
-        liveSocket.active = false
-        liveSocket.active = Qt.binding(function() { return root.liveEnabled })
-    }
-
-    function clearLive() {
-        liveVehicles = ({})
-        liveVersion++
-    }
-
-    function handleLiveMessage(text) {
-        var items = Geops.parseEvents(text)
-        if (items.length === 0)
+    function fetchLiveVehicles() {
+        if (!showMap || lastViewportBounds === null)
             return
-        var now = Date.now()
-        for (let key in liveVehicles) {
-            if (liveVehicles[key].seen < now - Geops.STALE_MS)
-                delete liveVehicles[key]
-        }
-        for (let i = 0; i < items.length; i++) {
-            if (items[i].type === "vehicle")
-                liveVehicles[items[i].id] = { feature: items[i].feature, seen: now }
-            else if (items[i].type === "deleted")
-                delete liveVehicles[items[i].id]
-        }
-        liveVersion++
-    }
-
-    // The version argument is unused on purpose: it makes this binding re-run when liveVehicles changes.
-    function buildLiveVehicles(nowValue, version) {
-        var result = []
-        for (let key in liveVehicles) {
-            let position = Geops.vehiclePosition(liveVehicles[key].feature, nowValue)
-            if (position !== null)
-                result.push(position)
-        }
-        return result
+        var requestId = ++liveRequestId
+        liveLoading = true
+        liveError = ""
+        liveDebug = ""
+        Transitous.fetchVehicles(lastViewportBounds, lastViewportZoom, function(error, vehicles) {
+            if (requestId !== liveRequestId)
+                return
+            liveLoading = false
+            if (error) {
+                liveError = "Live data unavailable"
+                liveDebug = "Error: " + error.message
+                return
+            }
+            liveError = ""
+            liveVehicles = vehicles
+            if (vehicles.length === 0)
+                liveDebug = Transitous.lastDebugInfo || "API returned no usable legs"
+        })
     }
 
     Timer {
@@ -271,45 +289,17 @@ PlasmoidItem {
 
     Timer {
         id: bboxDebounce
-        interval: 300
+        interval: 500
         repeat: false
-        onTriggered: root.sendBbox()
+        onTriggered: root.fetchLiveVehicles()
     }
 
+    // Poll Transitous for updated vehicle positions.
     Timer {
-        interval: 2000
-        running: root.liveEnabled
+        interval: 20000
+        running: root.showMap
         repeat: true
-        onTriggered: root.vehicleNowMs = Date.now()
-    }
-
-    Timer {
-        interval: 10000
-        running: liveSocket.status === WebSocket.Open
-        repeat: true
-        onTriggered: liveSocket.sendTextMessage("PING")
-    }
-
-    Timer {
-        interval: 30000
-        running: root.liveEnabled && (liveSocket.status === WebSocket.Error || liveSocket.status === WebSocket.Closed)
-        repeat: false
-        onTriggered: root.reconnectLive()
-    }
-
-    WebSocket {
-        id: liveSocket
-        url: Geops.socketUrl(root.geopsKey)
-        active: root.liveEnabled
-        onStatusChanged: {
-            if (liveSocket.status === WebSocket.Open)
-                root.sendBbox()
-            else if (liveSocket.status === WebSocket.Closed)
-                root.clearLive()
-        }
-        onTextMessageReceived: function(message) {
-            root.handleLiveMessage(message)
-        }
+        onTriggered: root.fetchLiveVehicles()
     }
 
     Component.onCompleted: {
@@ -649,19 +639,31 @@ PlasmoidItem {
                         Text {
                             visible: root.currentStop !== null && root.upcomingDepartures.length === 0
                                      && !root.departuresLoading && root.departuresError.length === 0
-                            text: "No upcoming departures."
+                            text: {
+                                if (root.currentStop !== null && root.currentStop.transportTypes.indexOf("BUS") !== -1
+                                        && root.departures.length === 0)
+                                    return "No departures found. Regional buses outside Munich city are included via MVV EFA."
+                                return "No upcoming departures."
+                            }
                             color: "#d6ecf5"
                             font.pixelSize: 13
+                            wrapMode: Text.Wrap
                             Layout.fillWidth: true
                         }
                         Repeater {
-                            model: root.upcomingDepartures.slice(0, 10)
+                            model: root.displayedDepartures
                             delegate: DepartureRow {
                                 required property var modelData
                                 Layout.fillWidth: true
                                 departure: modelData
                                 nowMs: root.nowMs
                             }
+                        }
+                        Controls.Button {
+                            visible: root.upcomingDepartures.length > root.displayedDepartures.length
+                            Layout.fillWidth: true
+                            text: "Show more (" + (root.upcomingDepartures.length - root.displayedDepartures.length) + " remaining)"
+                            onClicked: root.departuresShown += root.displayDepartureCap
                         }
                     }
                 }
@@ -681,7 +683,7 @@ PlasmoidItem {
                         RowLayout {
                             Layout.fillWidth: true
                             Text {
-                                text: "S-BAHN MAP"
+                                text: "LIVE MAP"
                                 color: "#cbe7f3"
                                 font.pixelSize: 11
                                 font.weight: Font.DemiBold
@@ -701,7 +703,7 @@ PlasmoidItem {
                             centerLat: root.currentStop !== null ? root.currentStop.latitude : 48.137245
                             centerLon: root.currentStop !== null ? root.currentStop.longitude : 11.575421
                             stations: root.mapStations
-                            vehicles: root.liveVehiclesView
+                            vehicles: root.liveVehicles
                             onViewportChanged: function(bounds, zoom) {
                                 root.updateBbox(bounds, zoom)
                             }
@@ -714,8 +716,8 @@ PlasmoidItem {
                     Layout.bottomMargin: 12
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    text: "Departures by MVG"
-                          + (root.geopsKey.length > 0 && root.showMap ? " · live trains by geOps" : "")
+                    text: "Departures by MVG · regional buses by MVV"
+                          + (root.showMap ? " · live vehicles by Transitous" : "")
                           + (root.showMap ? " · Map © OpenStreetMap contributors" : "")
                     color: "#b8d5e4"
                     font.pixelSize: 10

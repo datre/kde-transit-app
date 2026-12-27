@@ -10,8 +10,8 @@
         <entry name="selectedIndex" type="Int">
             <default>0</default>
         </entry>
-        <entry name="geopsApiKey" type="String">
-            <default></default>
+        <entry name="mapEnabled" type="Bool">
+            <default>true</default>
         </entry>
     </group>
 </kcfg>

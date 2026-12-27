@@ -4,6 +4,7 @@ import QtQuick.Controls as Controls
 import QtQuick.Effects
 import "../code/geo.js" as Geo
 import "../code/tiles.js" as Tiles
+import "../code/transit.js" as Transit
 
 Item {
     id: map
@@ -200,13 +201,14 @@ Item {
                 delegate: Rectangle {
                     id: vehicleMarker
                     required property var modelData
+                    readonly property var style: Transit.vehicleStyle(modelData.type)
 
                     x: map.projectX(modelData.longitude) - width / 2
                     y: map.projectY(modelData.latitude) - height / 2
                     width: vehicleLabel.implicitWidth + 10
                     height: 16
                     radius: 5
-                    color: "#008D4F"
+                    color: vehicleMarker.style.color
                     border.width: modelData.delayMinutes > 0 ? 2 : 1
                     border.color: modelData.delayMinutes > 0 ? "#ffd27a" : "#ffffff"
                     visible: x > -width && x < map.width && y > -height && y < map.height

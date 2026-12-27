@@ -1,17 +1,27 @@
 # Transit Board
 
-A Plasma 6 widget with the same structure and look as [Skycast Weather](../kde-weather-app). It shows live departures and delays for Munich public transport (S-Bahn, U-Bahn, trams and buses). For S-Bahn stops it also shows a zoomable OpenStreetMap preview with nearby S-Bahn stations and, if a geOps key is configured, the live position of S-Bahn trains.
+A Plasma 6 widget with the same structure and look as [Skycast Weather](../kde-weather-app). It shows live departures and delays for Munich public transport (S-Bahn, U-Bahn, trams and buses), including regional district buses outside Munich city. It also shows a zoomable OpenStreetMap with nearby stops and live vehicle positions for all transport modes.
+
+## Features
+
+- Search for a stop, station or address; saved stops appear as pills.
+- Departures refresh every 30 seconds; relative times update every 15 seconds.
+- Up to 12 departures shown initially, picked round-robin per line and direction so infrequent buses are not crowded out by frequent S-Bahn trains. A **Show more** button expands the list in steps of 12.
+- Line badges coloured by transport type, delay badges (on time / late / early / cancelled / planned), platform and disruption notes.
+- Regional buses outside Munich city (e.g. lines 217/220/221 at Unterhaching) via the MVV EFA endpoint, queried directly — no proxy needed.
+- Live map (toggle in settings, default on) with nearby stops, pan/zoom and a recenter button.
+- Live vehicle positions for **all transport modes** (S-Bahn, U-Bahn, tram, bus) via [Transitous](https://transitous.org) — free, no API key needed. Positions are estimated from realtime schedule data and refresh every 20 seconds.
 
 ## Data sources
 
 - **Departures, delays and stops:** the MVG (Münchner Verkehrsgesellschaft) API that mvg.de uses. It is not a documented public API, so it can change without notice.
-- **Live S-Bahn positions:** the geOps realtime API, which also powers the S-Bahn München live map. It needs a personal key. geOps offers free use for non-commercial purposes; request one from support@geops.io. Without a key the map still works, just without trains.
+- **Regional buses:** MVV's EFA departure monitor endpoint (`efa-alt.mvv-muenchen.de`). Same stop IDs as MVG. The endpoint is undocumented and unofficial; MVV's official API is closed beta. MVG entries win for lines it knows (they carry realtime data), and EFA adds only the lines MVG does not have.
+- **Live vehicle positions:** [Transitous](https://transitous.org) (`api.transitous.org`), a free community-run MOTIS-based routing API that aggregates GTFS-RT data. No API key required. Positions are interpolated from realtime stop times along each trip leg's geometry — estimated, not raw GPS. Covers all modes: S-Bahn, U-Bahn, tram and bus.
 - **Map:** © OpenStreetMap contributors, from tile.openstreetmap.org. Tile requests send an identifying User-Agent, as the [tile usage policy](https://operations.osmfoundation.org/policies/tiles/) requires. For a public release, use a commercial tile provider instead (see `tileUrl` in `contents/code/geo.js`).
 
 ## Requirements
 
 - Plasma 6.
-- The Qt 6 QtWebSockets QML module (`qt6-websockets-imports` on openSUSE).
 - For previewing: `plasmoidviewer` from `plasma6-sdk`.
 
 ## Install
@@ -32,13 +42,20 @@ To preview without installing:
 plasmoidviewer -a /path/to/kde-transit-app
 ```
 
+Or use the included update script to upgrade an existing installation and restart plasmashell:
+
+```sh
+./update.sh
+```
+
 ## Usage
 
 - Use the magnifier to search for a stop, station or address, then click a result to add it. Saved stops appear as pills; click one to show its departures.
 - The trash icon removes the selected stop.
 - Departures refresh every 30 seconds, and relative times update every 15 seconds.
-- On S-Bahn stops, drag the map to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop.
-- To add a geOps key, right-click the widget, choose **Configure…**, and open **General**.
+- The departure list shows 12 entries initially, picked round-robin per line so infrequent buses stay visible. Click **Show more** to expand by 12 more.
+- When the map is enabled (default on), drag to pan. Zoom with the mouse wheel, a double-click, or the + and − buttons. The pin button recenters on the stop. Live vehicle positions refresh every 20 seconds.
+- To toggle the map, right-click the widget, choose **Configure…**, and open **General**.
 
 ## Adding other networks
 
@@ -52,5 +69,5 @@ Each callback is called as `onDone(error, result)`. Stops are objects with `netw
 
 ## Development
 
-- `node --test tests/` runs the unit tests for the map projection, geOps message handling, MVG parsing, and tile encoding.
+- `node --test tests/` runs the unit tests for the map projection, MVG/MVV/Transitous parsing, polyline decoding, and tile encoding.
 - `qmllint6 -I /usr/lib64/qt6/qml contents/ui/*.qml contents/config/config.qml` lints the QML. The `Plasmoid.configuration` warnings it reports are expected, because `kcfg` keys only exist at runtime.
