@@ -104,3 +104,10 @@ for (const minutes of [2, 5, 10]) {
   console.log(`+${minutes} min locally:`, advanced.vehicles.length,
     "vehicles,", moved, "moved more than 20 m")
 }
+
+// How expensive one local recompute is, since the board runs it every second.
+const runs = 100
+const t0 = Date.now()
+for (let i = 0; i < runs; i++)
+  Transitous.refreshPositions(now + i * 1000)
+console.log("refreshPositions:", ((Date.now() - t0) / runs).toFixed(2), "ms per call")

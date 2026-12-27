@@ -410,8 +410,14 @@ function vehicleForHop(group, hop, nowMs) {
     if (path !== null) {
         var cum = entryCumulativeDistances({ polyline: hop.encoded }, path)
         var total = cum[cum.length - 1]
-        var fromAlong = nearestDistanceOnPath(path, cum, hop.fromLat, hop.fromLon)
-        var toAlong = nearestDistanceOnPath(path, cum, hop.toLat, hop.toLon)
+        // Where the hop's stops sit on its polyline never changes, and this runs
+        // once per second per vehicle, so compute it once per hop.
+        if (hop.fromAlong === undefined) {
+            hop.fromAlong = nearestDistanceOnPath(path, cum, hop.fromLat, hop.fromLon)
+            hop.toAlong = nearestDistanceOnPath(path, cum, hop.toLat, hop.toLon)
+        }
+        var fromAlong = hop.fromAlong
+        var toAlong = hop.toAlong
         var target = (!isNaN(fromAlong) && !isNaN(toAlong) && toAlong > fromAlong)
             ? fromAlong + (toAlong - fromAlong) * fraction
             : total * fraction

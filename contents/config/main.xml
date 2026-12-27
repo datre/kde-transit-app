@@ -13,5 +13,20 @@
         <entry name="mapEnabled" type="Bool">
             <default>true</default>
         </entry>
+        <entry name="mapHeight" type="Int">
+            <default>250</default>
+            <min>140</min>
+            <max>800</max>
+        </entry>
+        <entry name="vehicleUpdateSeconds" type="Int">
+            <default>1</default>
+            <min>1</min>
+            <max>30</max>
+        </entry>
+        <entry name="vehiclePollSeconds" type="Int">
+            <default>120</default>
+            <min>30</min>
+            <max>900</max>
+        </entry>
     </group>
 </kcfg>

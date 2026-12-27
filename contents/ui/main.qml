@@ -22,6 +22,18 @@ PlasmoidItem {
     readonly property var currentStop: selectedIndex < stops.length ? stops[selectedIndex] : null
     readonly property bool mapEnabled: Plasmoid.configuration.mapEnabled !== undefined ? Plasmoid.configuration.mapEnabled : true
     readonly property bool showMap: mapEnabled && currentStop !== null
+
+    // Settings (see configGeneral.qml). The map keeps a fixed height so that
+    // the debug line and the vehicle panel cannot resize it.
+    function clampInt(value, fallback, minimum, maximum) {
+        var number = Number(value)
+        if (isNaN(number))
+            number = fallback
+        return Math.max(minimum, Math.min(maximum, Math.round(number)))
+    }
+    readonly property int mapHeight: clampInt(Plasmoid.configuration.mapHeight, 250, 140, 800)
+    readonly property int vehicleUpdateSeconds: clampInt(Plasmoid.configuration.vehicleUpdateSeconds, 1, 1, 30)
+    readonly property int vehiclePollSeconds: clampInt(Plasmoid.configuration.vehiclePollSeconds, 120, 30, 900)
     readonly property int displayDepartureCap: 12
     property int departuresShown: displayDepartureCap
     readonly property var displayedDepartures: Transit.selectDisplayDepartures(upcomingDepartures, departuresShown)
@@ -79,7 +91,9 @@ PlasmoidItem {
     // Never start two requests closer together than this, however much the
     // view is panned: each one is several megabytes for the server.
     readonly property int liveMinGapMs: 15000
-    readonly property int livePollSeconds: Math.min(300, 120 + 60 * liveFailures)
+    readonly property int livePollSeconds: liveFailures === 0
+        ? vehiclePollSeconds
+        : Math.min(5 * vehiclePollSeconds, vehiclePollSeconds + 60 * liveFailures)
     property var selectedVehicle: null
     readonly property string liveStatus: {
         if (!showMap)
@@ -451,7 +465,7 @@ PlasmoidItem {
     }
 
     Timer {
-        interval: 10000
+        interval: root.vehicleUpdateSeconds * 1000
         running: root.showMap && root.visible
         repeat: true
         onTriggered: root.advanceLiveVehicles()
@@ -833,11 +847,14 @@ PlasmoidItem {
                 Rectangle {
                     visible: root.showMap
                     Layout.fillWidth: true
-                    implicitHeight: root.selectedVehicle !== null ? 480 : 300
+                    // Size to the content so the configured map height decides
+                    // the layout, never a text line appearing.
+                    implicitHeight: mapLayout.implicitHeight + 28
                     radius: 16
                     color: "#20ffffff"
 
                     ColumnLayout {
+                        id: mapLayout
                         anchors.fill: parent
                         anchors.margins: 14
                         spacing: 8
@@ -859,18 +876,26 @@ PlasmoidItem {
                                 Layout.maximumWidth: 230
                             }
                         }
-                        Text {
-                            visible: root.liveDebug.length > 0
-                            text: root.liveDebug
-                            color: "#88aacc"
-                            font.pixelSize: 9
-                            elide: Text.ElideRight
+                        // Always exactly one line tall, so diagnostics appearing
+                        // or disappearing cannot resize the map.
+                        Item {
                             Layout.fillWidth: true
+                            Layout.preferredHeight: Math.max(12, debugText.implicitHeight)
+
+                            Text {
+                                id: debugText
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: root.liveDebug
+                                color: "#88aacc"
+                                font.pixelSize: 9
+                                elide: Text.ElideRight
+                            }
                         }
                         TransitMap {
                             Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            Layout.preferredHeight: root.selectedVehicle !== null ? 250 : 250
+                            Layout.preferredHeight: root.mapHeight
                             centerLat: root.currentStop !== null ? root.currentStop.latitude : 48.137245
                             centerLon: root.currentStop !== null ? root.currentStop.longitude : 11.575421
                             stations: root.mapStations
